@@ -654,6 +654,9 @@ class AccountIsolationTests(unittest.TestCase):
         self.assertIn('id="map-weather"', index_html)
         self.assertIn('id="start-navigation"', index_html)
         self.assertIn('id="navigation-ui"', index_html)
+        self.assertIn('id="share-route-button"', index_html)
+        self.assertIn('id="shared-route-view"', index_html)
+        self.assertIn('id="account-share-manager"', index_html)
         self.assertNotIn("Most scenic", index_html)
 
     def test_route_api_rejects_points_outside_ireland(self) -> None:
@@ -671,6 +674,123 @@ class AccountIsolationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("island of Ireland", response.json["error"])
         route_request.assert_not_called()
+
+    def test_route_shares_publish_live_progress_and_can_be_revoked(self) -> None:
+        owner = APPLICATION.app.test_client()
+        other = APPLICATION.app.test_client()
+        owner_csrf = self.register(owner)
+        other_csrf = self.register(other)
+        route = {
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [[-6.26, 53.35], [-6.25, 53.36]],
+            }
+        }
+        created = owner.post(
+            "/api/route-shares",
+            json=route,
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(created.status_code, 201, created.json)
+        token = created.json["token"]
+        self.assertGreaterEqual(len(token), 40)
+        with APPLICATION.connect_db() as connection:
+            stored_share = connection.execute(
+                "SELECT token_hash, token_cipher, route_data, location_data FROM route_shares WHERE token_hash = ?",
+                (APPLICATION.route_share_token_hash(token),),
+            ).fetchone()
+        self.assertNotEqual(stored_share["token_hash"], token)
+        self.assertNotIn(token, stored_share["token_cipher"])
+        self.assertNotIn("coordinates", stored_share["route_data"])
+        self.assertNotIn("latitude", stored_share["location_data"])
+        self.assertEqual(
+            [share["token"] for share in owner.get("/api/route-shares").json["shares"]],
+            [token],
+        )
+        self.assertEqual(other.get("/api/route-shares").json["shares"], [])
+        share_page = owner.get(f"/share/{token}")
+        self.assertEqual(share_page.status_code, 200)
+        share_page.close()
+
+        public = APPLICATION.app.test_client()
+        initial = public.get(f"/api/shared-routes/{token}")
+        self.assertEqual(initial.status_code, 200)
+        self.assertEqual(initial.headers["Cache-Control"], "no-store")
+        self.assertEqual(initial.json["route"], route["geometry"])
+        route_version = initial.json["route_updated_at"]
+        self.assertIsNone(initial.json["location"]["latitude"])
+
+        location = {
+            "latitude": 53.351,
+            "longitude": -6.259,
+            "progress": 0.4,
+            "active": True,
+        }
+        updated = owner.post(
+            f"/api/route-shares/{token}/location",
+            json=location,
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(updated.status_code, 200, updated.json)
+        current = public.get(f"/api/shared-routes/{token}").json["location"]
+        self.assertEqual(current["latitude"], location["latitude"])
+        self.assertEqual(current["longitude"], location["longitude"])
+        self.assertEqual(current["progress"], location["progress"])
+        self.assertTrue(current["active"])
+        unchanged_route = public.get(
+            f"/api/shared-routes/{token}",
+            query_string={"route_updated_at": route_version},
+        )
+        self.assertIsNone(unchanged_route.json["route"])
+        self.assertEqual(unchanged_route.json["route_updated_at"], route_version)
+
+        updated_route_geometry = {
+            "type": "LineString",
+            "coordinates": [[-6.25, 53.36], [-6.26, 53.35]],
+        }
+        route_update = owner.put(
+            f"/api/route-shares/{token}/route",
+            json={"geometry": updated_route_geometry},
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(route_update.status_code, 200, route_update.json)
+        changed_route = public.get(f"/api/shared-routes/{token}").json
+        self.assertEqual(changed_route["route"], updated_route_geometry)
+        self.assertNotEqual(changed_route["route_updated_at"], route_version)
+
+        self.assertEqual(
+            other.post(
+                f"/api/route-shares/{token}/location",
+                json=location,
+                headers={"X-CSRF-Token": other_csrf},
+            ).status_code,
+            404,
+        )
+        invalid_progress = owner.post(
+            f"/api/route-shares/{token}/location",
+            json={**location, "progress": 1.5},
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(invalid_progress.status_code, 400)
+        outside_location = owner.post(
+            f"/api/route-shares/{token}/location",
+            json={**location, "latitude": 51.5, "longitude": -0.1},
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(outside_location.status_code, 400)
+        self.assertEqual(
+            other.delete(
+                f"/api/route-shares/{token}",
+                headers={"X-CSRF-Token": other_csrf},
+            ).status_code,
+            404,
+        )
+        revoked = owner.delete(
+            f"/api/route-shares/{token}",
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(revoked.status_code, 200)
+        self.assertEqual(public.get(f"/api/shared-routes/{token}").status_code, 404)
 
     def test_personal_stats_bike_profile_and_favorites_are_account_scoped(self) -> None:
         owner = APPLICATION.app.test_client()

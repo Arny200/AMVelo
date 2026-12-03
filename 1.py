@@ -197,6 +197,32 @@ def initialize_database() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS route_shares (
+                token_hash TEXT PRIMARY KEY,
+                token_cipher TEXT NOT NULL,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                route_data TEXT NOT NULL,
+                location_data TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                route_updated_at TEXT NOT NULL
+            )
+            """
+        )
+        _ensure_column(
+            connection,
+            "route_shares",
+            "route_updated_at",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        _ensure_column(
+            connection,
+            "route_shares",
+            "token_cipher",
+            "TEXT NOT NULL DEFAULT ''",
+        )
         _ensure_column(connection, "users", "bike_type", "TEXT NOT NULL DEFAULT 'road'")
         _ensure_column(connection, "users", "bike_model", "TEXT NOT NULL DEFAULT ''")
         _migrate_legacy_data(connection)
@@ -334,6 +360,40 @@ def decrypt_private_data(value: str) -> str:
         raise ValueError(
             "Stored private data cannot be decrypted; restore the original SECRET_KEY."
         ) from error
+
+
+def route_share_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def validate_shared_route(body: Any) -> dict[str, Any] | None:
+    geometry = body.get("geometry") if isinstance(body, dict) else None
+    coordinates = geometry.get("coordinates") if isinstance(geometry, dict) else None
+    if (
+        not isinstance(geometry, dict)
+        or geometry.get("type") != "LineString"
+        or not isinstance(coordinates, list)
+        or not 2 <= len(coordinates) <= 20000
+    ):
+        return None
+    validated_coordinates: list[list[float]] = []
+    for point in coordinates:
+        if (
+            not isinstance(point, list)
+            or len(point) < 2
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in point[:2]
+            )
+        ):
+            return None
+        longitude, latitude = float(point[0]), float(point[1])
+        if not is_on_ireland_island(latitude, longitude):
+            return None
+        validated_coordinates.append([longitude, latitude])
+    return {"type": "LineString", "coordinates": validated_coordinates}
 
 
 def encode_polyline(points: list[tuple[float, float]]) -> str:
@@ -1230,9 +1290,217 @@ def home():
     return send_from_directory(app.static_folder or "static", "index.html")
 
 
+@app.get("/share/<token>")
+def shared_route_page(token: str):
+    response = send_from_directory(app.static_folder or "static", "index.html")
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/healthz")
 def health():
     return jsonify({"status": "ok"})
+
+
+@app.post("/api/route-shares")
+@login_required
+def api_create_route_share():
+    route = validate_shared_route(request.get_json(silent=True))
+    if route is None:
+        return error_response("Choose a valid route on the island of Ireland to share.", 400)
+    token = secrets.token_urlsafe(32)
+    token_hash = route_share_token_hash(token)
+    now = utc_now()
+    initial_location = {
+        "latitude": None,
+        "longitude": None,
+        "progress": 0.0,
+        "updated_at": None,
+        "active": False,
+    }
+    with connect_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO route_shares
+                (token_hash, token_cipher, user_id, route_data, location_data, created_at, updated_at, route_updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                token_hash,
+                encrypt_private_data(token),
+                g.user_id,
+                encrypt_private_data(json.dumps(route, separators=(",", ":"))),
+                encrypt_private_data(json.dumps(initial_location, separators=(",", ":"))),
+                now,
+                now,
+                now,
+            ),
+        )
+    return jsonify({"token": token}), 201
+
+
+@app.get("/api/route-shares")
+@login_required
+def api_list_route_shares():
+    with connect_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT token_cipher, created_at, updated_at
+            FROM route_shares WHERE user_id = ?
+            ORDER BY created_at DESC
+            """,
+            (g.user_id,),
+        ).fetchall()
+    shares = []
+    for row in rows:
+        if not row["token_cipher"]:
+            continue
+        try:
+            token = decrypt_private_data(row["token_cipher"])
+        except ValueError:
+            logger.exception("Could not read an encrypted route share token")
+            return error_response("A saved route share is temporarily unavailable.", 500)
+        shares.append(
+            {
+                "token": token,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+        )
+    return jsonify({"shares": shares})
+
+
+@app.post("/api/route-shares/<token>/location")
+@login_required
+def api_update_route_share_location(token: str):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return error_response("Send a current location and route progress.", 400)
+    values = (body.get("latitude"), body.get("longitude"), body.get("progress"))
+    if any(
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        for value in values
+    ):
+        return error_response("Send valid location coordinates and route progress.", 400)
+    try:
+        latitude, longitude, progress = (float(value) for value in values)
+    except (TypeError, ValueError):
+        return error_response("Send valid location coordinates and route progress.", 400)
+    active = body.get("active")
+    if (
+        not math.isfinite(latitude)
+        or not math.isfinite(longitude)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+        or not is_on_ireland_island(latitude, longitude)
+        or not math.isfinite(progress)
+        or not 0 <= progress <= 1
+        or not isinstance(active, bool)
+    ):
+        return error_response(
+            "Choose a valid current location on the island of Ireland and route progress.",
+            400,
+        )
+    now = utc_now()
+    location = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "progress": progress,
+        "updated_at": now,
+        "active": active,
+    }
+    with connect_db() as connection:
+        updated = connection.execute(
+            """
+            UPDATE route_shares SET location_data = ?, updated_at = ?
+            WHERE token_hash = ? AND user_id = ?
+            """,
+            (
+                encrypt_private_data(json.dumps(location, separators=(",", ":"))),
+                now,
+                route_share_token_hash(token),
+                g.user_id,
+            ),
+        )
+    if updated.rowcount == 0:
+        return error_response("This route share is no longer available.", 404)
+    return jsonify({"updated": True})
+
+
+@app.put("/api/route-shares/<token>/route")
+@login_required
+def api_update_route_share_route(token: str):
+    route = validate_shared_route(request.get_json(silent=True))
+    if route is None:
+        return error_response("Choose a valid route on the island of Ireland to share.", 400)
+    token_hash = route_share_token_hash(token)
+    now = utc_now()
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT location_data FROM route_shares WHERE token_hash = ? AND user_id = ?",
+            (token_hash, g.user_id),
+        ).fetchone()
+        if row is None:
+            return error_response("This route share is no longer available.", 404)
+        location = json.loads(decrypt_private_data(row["location_data"]))
+        location["progress"] = 0.0
+        connection.execute(
+            """
+            UPDATE route_shares
+            SET route_data = ?, location_data = ?, updated_at = ?, route_updated_at = ?
+            WHERE token_hash = ? AND user_id = ?
+            """,
+            (
+                encrypt_private_data(json.dumps(route, separators=(",", ":"))),
+                encrypt_private_data(json.dumps(location, separators=(",", ":"))),
+                now,
+                now,
+                token_hash,
+                g.user_id,
+            ),
+        )
+    return jsonify({"updated": True})
+
+
+@app.delete("/api/route-shares/<token>")
+@login_required
+def api_revoke_route_share(token: str):
+    with connect_db() as connection:
+        deleted = connection.execute(
+            "DELETE FROM route_shares WHERE token_hash = ? AND user_id = ?",
+            (route_share_token_hash(token), g.user_id),
+        )
+    if deleted.rowcount == 0:
+        return error_response("This route share is no longer available.", 404)
+    return jsonify({"revoked": True})
+
+
+@app.get("/api/shared-routes/<token>")
+def api_get_shared_route(token: str):
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT route_data, location_data, route_updated_at FROM route_shares WHERE token_hash = ?",
+            (route_share_token_hash(token),),
+        ).fetchone()
+    if row is None:
+        return error_response("This route share is no longer available.", 404)
+    try:
+        route = (
+            json.loads(decrypt_private_data(row["route_data"]))
+            if request.args.get("route_updated_at") != row["route_updated_at"]
+            else None
+        )
+        location = json.loads(decrypt_private_data(row["location_data"]))
+    except (ValueError, json.JSONDecodeError):
+        logger.exception("Could not read the encrypted data for a shared route")
+        return error_response("This shared route is temporarily unavailable.", 500)
+    return jsonify(
+        {
+            "route": route,
+            "route_updated_at": row["route_updated_at"],
+            "location": location,
+        }
+    )
 
 
 @app.get("/api/aircraft")

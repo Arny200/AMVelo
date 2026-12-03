@@ -74,6 +74,11 @@
           <button id="logout-button" type="button">Sign out</button>
         </span>
       </div>
+      <div class="account-share-manager" id="account-share-manager" aria-label="Manage shared routes" hidden>
+        <strong>ACTIVE ROUTE SHARES</strong>
+        <div id="account-share-items"></div>
+        <p id="account-share-error" role="status" hidden></p>
+      </div>
 
       <div class="private-content" id="private-content" hidden>
       <nav class="workspace-tabs" role="tablist" aria-label="Your AMVelo sections">
@@ -193,6 +198,18 @@
           <span><strong>Start navigation</strong><small>Live GPS guidance on the selected route</small></span>
           <span class="navigate-button-arrow" aria-hidden="true">↗</span>
         </button>
+        <div class="route-share-controls">
+          <button class="share-route-button" id="share-route-button" type="button">Share live route</button>
+          <div class="route-share-link" id="route-share-link" hidden>
+            <label for="route-share-url">Anyone with this link can see your live location and route progress.</label>
+            <input id="route-share-url" type="url" readonly>
+            <div>
+              <button id="copy-route-share" type="button">Copy link</button>
+              <button id="stop-route-sharing" type="button">Stop sharing</button>
+            </div>
+            <p id="route-share-status" role="status">Start navigation to share your live location.</p>
+          </div>
+        </div>
         <p class="navigation-error" id="navigation-error" role="status" hidden></p>
       </section>
 
@@ -319,6 +336,16 @@
       <div class="map-legend"><span class="legend-mark"></span><span>YOUR RIDES</span><span class="legend-divider"></span><span class="legend-route"></span><span>PLANNED ROUTE</span><span class="legend-divider"></span><span class="greenway-key legend-greenway"></span><span>GREENWAYS</span></div>
       <div class="map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a> · Routing by OpenStreetMap · Greenway data © OSM</div>
       <div class="aircraft-attribution" id="aircraft-attribution" hidden>Live aircraft data · ADSB.lol</div>
+      <section class="shared-route-view" id="shared-route-view" aria-label="Shared live route" hidden>
+        <div class="shared-route-card">
+          <a href="/" aria-label="AMVelo home">AMVelo</a>
+          <strong id="shared-route-heading">Live route</strong>
+          <span id="shared-route-progress-label">Loading route…</span>
+          <div class="navigation-route-progress"><span id="shared-route-progress"></span></div>
+          <small id="shared-route-location-status">Waiting for the rider’s location…</small>
+          <p id="shared-route-error" role="status" hidden></p>
+        </div>
+      </section>
       <section class="navigation-ui" id="navigation-ui" aria-label="Bike navigation" hidden>
         <div class="navigation-guidance">
           <button class="navigation-exit" id="end-navigation" type="button" aria-label="End navigation">×</button>
@@ -383,7 +410,7 @@
     </div>
     <div class="eyebrow">A LITTLE TRANSPARENCY</div>
     <h2>Yours, all the way.</h2>
-    <p>Your account can only read its own rides; accounts are separated in storage and personal API responses are not publicly cached. The site operator must protect the server and its database. We import only the Strava activities list and cycling tracks from your archive, not the separate profile, social, health, or privacy-zone files.</p>
+    <p>Your account can only read its own rides; accounts are separated in storage and personal API responses are not publicly cached. If you create a route share link, anyone with that link can see the selected route, your current location while navigating, and your progress. It remains available until you choose Stop sharing; the last location stays visible after navigation ends. Treat the link as public. The site operator must protect the server and its database. We import only the Strava activities list and cycling tracks from your archive, not the separate profile, social, health, or privacy-zone files.</p>
     <p>To plan a route, the app sends your chosen departure, stops, and arrival points to its bicycle-routing provider. Place search sends your search text to OpenStreetMap's Nominatim service; current weather for the map centre and route, sampled route elevations, and sunset times are requested from Open-Meteo; and map tiles reveal the displayed map area to OpenStreetMap. Greenway paths are mapped OpenStreetMap bicycle routes, so completeness depends on the community map data. Use of these external services is optional to your account but needed for those features.</p>
     <p>Connect Strava to sync future rides, or import an archive snapshot. You can also sync manually any time.</p>
     <p>Route estimates use your median moving speed from recent rides. They’re a guide, not a promise—and don’t include stops or traffic signals.</p>

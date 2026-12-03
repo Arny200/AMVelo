@@ -1,4 +1,5 @@
 const initialTheme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+const sharedRouteToken = location.pathname.match(/^\/share\/([A-Za-z0-9_-]+)$/)?.[1] || null;
 const boundaryResponse = await fetch("/static/ireland-boundary.geojson");
 if (!boundaryResponse.ok) {
   throw new Error(`Could not load the Ireland map outline (${boundaryResponse.status}).`);
@@ -114,6 +115,16 @@ let aircraftMapRefreshTimer = null;
 let logoClickTimer = null;
 let logoClickCount = 0;
 let routeLayer = null;
+let sharedRouteLayer = null;
+let sharedRiderMarker = null;
+let sharedRouteSignature = "";
+let sharedRouteVersion = null;
+let sharedRoutePollTimer = null;
+let activeShareToken = null;
+let latestSharedLocation = null;
+let routeShareLocationTimer = null;
+let routeShareLastUpdate = 0;
+let routeShareUpdatePending = false;
 let originMarker = null;
 let destinationMarker = null;
 let origin = null;
@@ -289,6 +300,282 @@ async function loadCsrfToken() {
     throw new Error(result.error || "Could not start a secure session. Refresh the page.");
   }
   csrfToken = result.csrf_token;
+}
+
+function updateRouteShareStatus(message, isError = false) {
+  $("route-share-status").textContent = message;
+  $("route-share-status").style.color = isError ? "#bd6257" : "";
+}
+
+async function copyRouteShareLink(url, onStatus) {
+  try {
+    await navigator.clipboard.writeText(url);
+    onStatus("Share link copied.", false);
+  } catch (error) {
+    onStatus("Copy is unavailable. Select the link to copy it.", true);
+  }
+}
+
+async function loadRouteShares() {
+  const manager = $("account-share-manager");
+  const items = $("account-share-items");
+  const errorPanel = $("account-share-error");
+  try {
+    const result = await fetchJson("/api/route-shares");
+    const shares = result.shares;
+    if (!shares.some((share) => share.token === activeShareToken)) {
+      activeShareToken = shares[0]?.token || null;
+    }
+    const activeShare = shares.find((share) => share.token === activeShareToken);
+    items.replaceChildren(...shares.map((share) => {
+      const row = document.createElement("div");
+      row.className = "account-share-item";
+      const input = document.createElement("input");
+      input.type = "url";
+      input.readOnly = true;
+      input.setAttribute("aria-label", "Route share link");
+      input.value = new URL(`/share/${encodeURIComponent(share.token)}`, location.origin).href;
+      const actions = document.createElement("div");
+      const copyButton = document.createElement("button");
+      copyButton.type = "button";
+      copyButton.textContent = "Copy link";
+      copyButton.addEventListener("click", () => {
+        void copyRouteShareLink(input.value, (message, isError) => {
+          errorPanel.textContent = message;
+          errorPanel.hidden = false;
+          errorPanel.style.color = isError ? "#bd6257" : "";
+        });
+      });
+      const revokeButton = document.createElement("button");
+      revokeButton.type = "button";
+      revokeButton.textContent = "Stop sharing";
+      revokeButton.addEventListener("click", () => {
+        void revokeRouteShare(share.token, revokeButton);
+      });
+      actions.append(copyButton, revokeButton);
+      row.append(input, actions);
+      return row;
+    }));
+    errorPanel.hidden = true;
+    manager.hidden = shares.length === 0;
+    $("route-share-link").hidden = !activeShare;
+    $("share-route-button").hidden = Boolean(activeShare);
+    if (activeShare) {
+      $("route-share-url").value =
+        new URL(`/share/${encodeURIComponent(activeShare.token)}`, location.origin).href;
+      $("share-route-button").disabled = false;
+      $("share-route-button").textContent = "Share live route";
+    }
+  } catch (error) {
+    errorPanel.textContent = error.message;
+    errorPanel.hidden = false;
+    manager.hidden = false;
+  }
+}
+
+async function createRouteShare() {
+  const option = routeOptions.find((item) => item.id === selectedRouteId);
+  if (!option) return;
+  const button = $("share-route-button");
+  button.disabled = true;
+  button.textContent = "Creating link…";
+  try {
+    const result = await fetchJson("/api/route-shares", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ geometry: option.geometry }),
+    });
+    activeShareToken = result.token;
+    const shareUrl = new URL(`/share/${encodeURIComponent(result.token)}`, location.origin);
+    $("route-share-url").value = shareUrl.href;
+    $("route-share-link").hidden = false;
+    void loadRouteShares();
+    button.hidden = true;
+    updateRouteShareStatus("Start navigation to share your live location.");
+  } catch (error) {
+    updateRouteShareStatus(error.message, true);
+  } finally {
+    if (!activeShareToken) {
+      button.disabled = false;
+      button.textContent = "Share live route";
+    }
+  }
+}
+
+async function syncSharedRoute(option) {
+  if (!activeShareToken) return;
+  try {
+    await fetchJson(`/api/route-shares/${encodeURIComponent(activeShareToken)}/route`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ geometry: option.geometry }),
+    });
+    updateRouteShareStatus("The shared route has been updated.");
+  } catch (error) {
+    updateRouteShareStatus(error.message, true);
+  }
+}
+
+async function revokeRouteShare(token, button) {
+  button.disabled = true;
+  try {
+    await fetchJson(`/api/route-shares/${encodeURIComponent(token)}`, { method: "DELETE" });
+    if (token === activeShareToken) {
+      activeShareToken = null;
+      latestSharedLocation = null;
+      if (routeShareLocationTimer) clearTimeout(routeShareLocationTimer);
+      routeShareLocationTimer = null;
+      $("route-share-link").hidden = true;
+      $("share-route-button").hidden = false;
+      $("share-route-button").disabled = false;
+      $("share-route-button").textContent = "Share live route";
+    }
+    await loadRouteShares();
+  } catch (error) {
+    if (error.status === 404) {
+      if (token === activeShareToken) {
+        activeShareToken = null;
+        latestSharedLocation = null;
+        if (routeShareLocationTimer) clearTimeout(routeShareLocationTimer);
+        routeShareLocationTimer = null;
+        $("route-share-link").hidden = true;
+        $("share-route-button").hidden = false;
+        $("share-route-button").disabled = false;
+        $("share-route-button").textContent = "Share live route";
+      }
+      updateRouteShareStatus("This route share has already been stopped.", true);
+      await loadRouteShares();
+    } else {
+      updateRouteShareStatus(error.message, true);
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function stopRouteSharing() {
+  if (!activeShareToken) return;
+  await revokeRouteShare(activeShareToken, $("stop-route-sharing"));
+}
+
+async function flushSharedLocation() {
+  if (!activeShareToken || routeShareUpdatePending || !latestSharedLocation) return;
+  const token = activeShareToken;
+  const locationUpdate = latestSharedLocation;
+  latestSharedLocation = null;
+  routeShareUpdatePending = true;
+  routeShareLastUpdate = Date.now();
+  try {
+    await fetchJson(`/api/route-shares/${encodeURIComponent(token)}/location`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(locationUpdate),
+    });
+    updateRouteShareStatus(
+      locationUpdate.active
+        ? "Your live location and progress are being shared."
+        : "Navigation ended. Your last location remains visible until you stop sharing.",
+    );
+  } catch (error) {
+    updateRouteShareStatus(error.message, true);
+  } finally {
+    routeShareUpdatePending = false;
+    if (latestSharedLocation && activeShareToken) {
+      queueSharedLocation(latestSharedLocation, true);
+    }
+  }
+}
+
+function queueSharedLocation(locationUpdate, immediate = false) {
+  if (!activeShareToken) return;
+  latestSharedLocation = locationUpdate;
+  if (routeShareLocationTimer) clearTimeout(routeShareLocationTimer);
+  const delay = immediate
+    ? 0
+    : Math.max(0, 5000 - (Date.now() - routeShareLastUpdate));
+  routeShareLocationTimer = setTimeout(() => {
+    routeShareLocationTimer = null;
+    void flushSharedLocation();
+  }, delay);
+}
+
+async function loadSharedRoute() {
+  document.body.classList.add("shared-mode");
+  $("shared-route-view").hidden = false;
+  $("navigation-ui").hidden = true;
+  let sharedRouteUnavailable = false;
+  async function refreshSharedRoute() {
+    try {
+      const routeVersionQuery = sharedRouteVersion
+        ? `?route_updated_at=${encodeURIComponent(sharedRouteVersion)}`
+        : "";
+      const data = await fetchJson(
+        `/api/shared-routes/${encodeURIComponent(sharedRouteToken)}${routeVersionQuery}`,
+      );
+      if (data.route) {
+        const coordinates = data.route.coordinates.map(([longitude, latitude]) => [latitude, longitude]);
+        const signature = JSON.stringify(data.route);
+        if (signature !== sharedRouteSignature) {
+          if (sharedRouteLayer) sharedRouteLayer.remove();
+          sharedRouteLayer = L.polyline(coordinates, {
+            color: "#355f4a",
+            weight: 5,
+            opacity: 0.9,
+            lineCap: "round",
+            lineJoin: "round",
+          }).addTo(map);
+          sharedRouteSignature = signature;
+          map.fitBounds(sharedRouteLayer.getBounds(), { padding: [55, 35] });
+        }
+      }
+      sharedRouteVersion = data.route_updated_at;
+      const locationData = data.location;
+      if (Number.isFinite(locationData.latitude) && Number.isFinite(locationData.longitude)) {
+        const point = [locationData.latitude, locationData.longitude];
+        if (!sharedRiderMarker) {
+          sharedRiderMarker = L.circleMarker(point, {
+            radius: 9,
+            color: "#fff",
+            weight: 3,
+            fillColor: "#2876e2",
+            fillOpacity: 1,
+          }).addTo(map);
+        } else {
+          sharedRiderMarker.setLatLng(point);
+        }
+      }
+      const progress = Math.max(0, Math.min(1, Number(locationData.progress) || 0));
+      $("shared-route-progress").style.width = `${progress * 100}%`;
+      $("shared-route-progress-label").textContent = `${Math.round(progress * 100)}% complete`;
+      $("shared-route-heading").textContent = progress >= 1 ? "Route complete" : "Live route";
+      const locationAge = locationData.updated_at
+        ? Date.now() - new Date(locationData.updated_at).getTime()
+        : Infinity;
+      const isLive = locationData.active && locationAge < 30000;
+      $("shared-route-location-status").textContent = !locationData.updated_at
+        ? "Waiting for the rider to start navigation…"
+        : `${isLive ? "Live location" : "Last known location"} · updated ${new Date(locationData.updated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+      $("shared-route-error").hidden = true;
+      $("map-status").textContent = "Following a shared route";
+    } catch (error) {
+      $("shared-route-error").textContent =
+        error.status === 404
+          ? "This route is unavailable or sharing has been stopped."
+          : error.message;
+      $("shared-route-error").hidden = false;
+      $("shared-route-progress-label").textContent = "Route unavailable";
+      sharedRouteUnavailable = error.status === 404;
+      if (error.status === 404 && sharedRoutePollTimer) {
+        clearInterval(sharedRoutePollTimer);
+        sharedRoutePollTimer = null;
+      }
+    }
+  }
+  await refreshSharedRoute();
+  if (!sharedRouteUnavailable && !sharedRoutePollTimer) {
+    sharedRoutePollTimer = setInterval(refreshSharedRoute, 5000);
+  }
+  requestAnimationFrame(() => map.invalidateSize());
 }
 
 function setMapStatus(text) {
@@ -647,6 +934,9 @@ async function removeFavorite(favoriteId) {
 
 function renderSignedOut() {
   statusData = null;
+  activeShareToken = null;
+  $("account-share-manager").hidden = true;
+  $("account-share-items").replaceChildren();
   $("auth-card").hidden = false;
   $("account-bar").hidden = true;
   $("private-content").hidden = true;
@@ -687,6 +977,7 @@ async function loadStatus() {
     const data = await fetchJson("/api/status");
     renderStatus(data);
     if (data.activity_count) await loadRides();
+    await loadRouteShares();
   } catch (error) {
     if (error.status === 401) {
       renderSignedOut();
@@ -1801,6 +2092,7 @@ function refreshRouteSchedule() {
 
 async function selectRouteOption(option) {
   drawSelectedRoute(option);
+  void syncSharedRoute(option);
   void renderElevationProfile(option);
   await updateRouteSchedule(option);
   const totalDistance = option.distance_km + (returnRoute?.distance_km || 0);
@@ -2010,6 +2302,10 @@ function updateNavigationDisplay(position, accuracy, speedMetersPerSecond) {
     navigationAccuracy.setLatLng(latLng).setRadius(accuracy);
   }
   navigationLastPosition = latLng;
+  const progress = totalMeters ? navigationProgressMeters / totalMeters : 0;
+  queueSharedLocation(
+    { latitude: position.lat, longitude: position.lon, progress, active: true },
+  );
   map.setView(latLng, Math.max(map.getZoom(), 16), { animate: true, duration: 0.4 });
 }
 
@@ -2076,6 +2372,7 @@ function startReturnNavigation() {
   prepareNavigationRoute(returnRoute);
   navigationProgressMeters = 0;
   navigationLastPosition = null;
+  void syncSharedRoute(returnRoute);
   $("navigation-instruction").textContent = "Return to your departure point";
   $("navigation-subtext").textContent = "Following your planned return route";
   $("navigation-return-button").hidden = true;
@@ -2111,6 +2408,18 @@ function endNavigation() {
   navigationDeadlineRequestId += 1;
   navigationReturnDeadline = null;
   navigationRouteIsReturn = false;
+  if (navigationLastPosition) {
+    const totalMeters = navigationCumulativeMeters[navigationCumulativeMeters.length - 1] || 0;
+    queueSharedLocation(
+      {
+        latitude: navigationLastPosition[0],
+        longitude: navigationLastPosition[1],
+        progress: totalMeters ? navigationProgressMeters / totalMeters : 0,
+        active: false,
+      },
+      true,
+    );
+  }
   $("navigation-return-button").hidden = true;
   $("navigation-deadline").hidden = true;
   if (navigationWatchId !== null) {
@@ -2231,6 +2540,11 @@ for (const tab of document.querySelectorAll(".workspace-tab")) {
   tab.addEventListener("click", () => setWorkspaceView(tab.dataset.view));
 }
 $("start-navigation").addEventListener("click", startNavigation);
+$("share-route-button").addEventListener("click", createRouteShare);
+$("copy-route-share").addEventListener("click", () => {
+  void copyRouteShareLink($("route-share-url").value, updateRouteShareStatus);
+});
+$("stop-route-sharing").addEventListener("click", stopRouteSharing);
 $("end-navigation").addEventListener("click", endNavigation);
 $("navigation-recenter").addEventListener("click", () => {
   if (navigationLastPosition) {
@@ -2456,6 +2770,10 @@ if (new URLSearchParams(location.search).has("connected")) {
   history.replaceState({}, "", "/");
 }
 async function initialize() {
+  if (sharedRouteToken) {
+    await loadSharedRoute();
+    return;
+  }
   try {
     await loadCsrfToken();
     await loadStatus();

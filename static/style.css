@@ -67,6 +67,14 @@ button { color: inherit; }
 .account-bar strong { color: #58675d; font-weight: 500; letter-spacing: 0; }
 .account-bar button { min-height: 34px; padding: 6px 0 6px 10px; border: 0; background: transparent; color: var(--green-dark); font-size: 10px; cursor: pointer; }
 .account-bar #delete-account-button { color: #9a6a62; }
+.account-share-manager { display: grid; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.account-share-manager strong { color: var(--muted); font-family: var(--mono); font-size: 8px; font-weight: 400; letter-spacing: .5px; }
+.account-share-item { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-soft); }
+.account-share-item input { width: 100%; min-width: 0; min-height: 33px; padding: 0 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); color: var(--ink); font-size: 9px; }
+.account-share-item > div { display: flex; justify-content: flex-end; gap: 8px; }
+.account-share-manager button { min-height: 29px; padding: 0 6px; border: 0; background: transparent; color: var(--green-dark); font-size: 9px; cursor: pointer; }
+.account-share-manager button:last-child { color: #a26e63; }
+.account-share-manager > p { margin: 0; color: #bd6257; font-size: 9px; }
 .delete-confirm-button { width: 100%; min-height: 44px; margin-top: 8px; border: 0; border-radius: 7px; background: #934d43; color: white; font-size: 11px; font-weight: 600; cursor: pointer; }
 .delete-confirm-button:disabled { opacity: .55; cursor: wait; }
 .private-content { display: contents; }
@@ -163,6 +171,14 @@ h1 { margin: 15px 0 6px; font-family: var(--display); font-size: 42px; line-heig
 .route-option:hover, .route-option[aria-pressed="true"] { border-color: #9ab5a3; background: var(--green-pale); }
 .route-option strong { font-size: 10px; font-weight: 600; text-transform: capitalize; }
 .route-option span { color: var(--muted); font-size: 9px; line-height: 1.45; }
+.route-share-controls { margin-top: 9px; }
+.share-route-button, .route-share-link button { min-height: 36px; padding: 0 11px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--green-dark); font-size: 10px; font-weight: 600; cursor: pointer; }
+.share-route-button { width: 100%; }
+.route-share-link { display: grid; gap: 7px; padding: 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); }
+.route-share-link label, .route-share-link p { margin: 0; color: var(--muted); font-size: 9px; line-height: 1.45; }
+.route-share-link input { width: 100%; min-width: 0; min-height: 35px; padding: 0 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); color: var(--ink); font-size: 10px; }
+.route-share-link > div { display: flex; gap: 7px; }
+.route-share-link > div button:last-child { color: #a26e63; }
 .route-gradient { margin-top: 12px; padding: 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .route-gradient .section-title { gap: 8px; }
 .route-gradient .section-title span:last-child { color: var(--ink); font-family: var(--sans); font-size: 9px; letter-spacing: 0; }
@@ -290,6 +306,15 @@ h1 { margin: 15px 0 6px; font-family: var(--display); font-size: 42px; line-heig
 .legend-divider { width: 1px; height: 12px; margin: 0 3px; background: #e1e6e0; }
 .map-attribution { position: absolute; z-index: 400; right: 9px; bottom: 3px; padding: 2px 5px; background: var(--surface); color: var(--muted); font-size: 8px; }
 .aircraft-attribution { position: absolute; z-index: 400; right: 9px; bottom: 24px; padding: 4px 6px; border-radius: 4px; background: var(--surface); color: var(--muted); font-size: 8px; }
+.shared-route-view { position: absolute; z-index: 800; inset: 0; pointer-events: none; }
+.shared-route-card { position: absolute; top: max(16px, env(safe-area-inset-top)); left: 50%; width: min(390px, calc(100% - 28px)); display: grid; gap: 9px; padding: 16px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); box-shadow: 0 5px 24px #14231f30; color: var(--ink); pointer-events: auto; transform: translateX(-50%); }
+.shared-route-card > a { color: var(--green-dark); font-family: var(--display); font-size: 12px; font-weight: 700; text-decoration: none; }
+.shared-route-card > strong { font-family: var(--display); font-size: 18px; }
+.shared-route-card > span { color: var(--muted); font-size: 12px; }
+.shared-route-card .navigation-route-progress { margin-top: 0; background: var(--line); }
+.shared-route-card .navigation-route-progress span { background: var(--green); }
+.shared-route-card > small, .shared-route-card > p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.45; }
+.shared-route-card > p { color: #bd6257; }
 .aircraft-icon-wrap { border: 0; background: transparent; }
 .aircraft-icon { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; background: #fff; box-shadow: 0 1px 5px #17231f55; color: #3878d3; font-size: 16px; transform: rotate(var(--heading)); }
 .aircraft-popup { min-width: 155px; display: grid; gap: 6px; padding: 2px; }
@@ -427,3 +452,14 @@ body.nav-mode .rides-toggle,
 body.nav-mode .map-locate,
 body.nav-mode .map-legend,
 body.nav-mode .map-attribution { display: none; }
+body.shared-mode { overflow: hidden; }
+body.shared-mode .app-shell { height: 100vh; min-height: 100vh; grid-template-columns: minmax(0, 1fr); }
+body.shared-mode .sidebar { display: none; }
+body.shared-mode .map-stage { position: fixed; z-index: 1100; inset: 0; width: 100%; height: 100vh; min-height: 100vh; }
+body.shared-mode .map-top-card,
+body.shared-mode .map-weather,
+body.shared-mode .greenways-toggle,
+body.shared-mode .rides-toggle,
+body.shared-mode .map-locate,
+body.shared-mode .map-legend,
+body.shared-mode .map-attribution { display: none; }
