@@ -24,7 +24,7 @@
     }
   </script>
   <link rel="preconnect" href="https://unpkg.com">
-  <link rel="preconnect" href="https://tile.openstreetmap.org">
+  <link rel="preconnect" href="https://a.basemaps.cartocdn.com">
   <link rel="preconnect" href="https://api.open-meteo.com">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <link rel="stylesheet" href="/static/style.css">
@@ -33,7 +33,7 @@
   <div class="app-shell">
     <aside class="sidebar">
       <header class="topbar">
-        <a class="brand" id="brand" href="/" aria-label="AMVelo home" title="Tap three times for a surprise">
+        <a class="brand" id="brand" href="/" aria-label="AMVelo home" title="Double-tap to toggle full-screen map">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 32 32" fill="none"><circle cx="8" cy="22" r="5.5"/><circle cx="24" cy="22" r="5.5"/><path d="m8 22 6-10 6 10H8Zm6-10h5m-3 0 8 10"/></svg>
           </span>
@@ -187,6 +187,21 @@
         <p class="estimate-note" id="estimate-note">Ride time uses your imported Strava moving speeds and the route distance; it excludes breaks and traffic.</p>
         <div class="route-option-heading"><span>ROUTE OPTIONS</span><span>Bike-route alternatives</span></div>
         <div class="route-options" id="route-options" role="group" aria-label="Route options"></div>
+        <div class="route-grade-legend" aria-label="Route gradient colours">
+          <span><i class="grade-flat"></i>Flat</span>
+          <span><i class="grade-climb"></i>Uphill</span>
+          <span><i class="grade-steep"></i>Steep</span>
+          <span><i class="grade-downhill"></i>Downhill</span>
+        </div>
+        <button class="manual-route-button" id="manual-route-button" type="button">Add manual route waypoints</button>
+        <div class="manual-route-controls" id="manual-route-controls" hidden>
+          <p>Tap the map to add up to five waypoints. Routes will follow roads near your selections.</p>
+          <span id="manual-route-count">0 waypoints added</span>
+          <div>
+            <button type="button" id="manual-route-cancel">Cancel</button>
+            <button type="button" id="manual-route-finish">Plan via these points</button>
+          </div>
+        </div>
         <section class="route-gradient" id="route-gradient" hidden aria-label="Route elevation profile">
           <div class="section-title"><span>ROUTE GRADIENT</span><span id="gradient-summary">—</span></div>
           <div class="gradient-chart" id="gradient-chart"></div>
@@ -213,23 +228,9 @@
         <p class="navigation-error" id="navigation-error" role="status" hidden></p>
       </section>
 
-      <section class="strava-card" id="strava-card">
-        <div class="strava-card-top">
-          <div class="strava-icon" aria-hidden="true">S</div>
-          <div><strong id="connection-title">Your rides, your rhythm.</strong><p id="connection-copy">Connect Strava to make every estimate yours.</p></div>
-        </div>
-        <a class="strava-button" id="connect-button" href="/auth/strava">
-          <span>Connect with Strava</span><span aria-hidden="true">↗</span>
-        </a>
-        <div class="sync-details" id="sync-details" hidden>
-          <span><i class="sync-dot"></i><span id="sync-label">Syncing ride history</span></span>
-          <button id="sync-button" type="button">Sync now</button>
-        </div>
-      </section>
-
       <section class="archive-card" id="archive-card">
         <div class="section-title"><span>IMPORT YOUR STRAVA ARCHIVE</span><span aria-hidden="true">↗</span></div>
-        <p>Your export is imported into this account only. We use the activity list and ride tracks; profile, social, health, and privacy-zone files are ignored.</p>
+        <p>Your export is imported into this account only. We use the activity list and ride tracks; profile, social, health, and privacy-zone files are ignored. Your latest uploaded ZIP is kept encrypted in your account.</p>
         <form id="archive-form">
           <label class="archive-file-picker" for="archive-file">
             <input class="archive-file-input" id="archive-file" name="archive" type="file" accept=".zip,application/zip" required>
@@ -239,7 +240,8 @@
           </label>
           <button class="archive-button" id="archive-submit" type="submit"><span>Import ride history</span><span aria-hidden="true">↗</span></button>
         </form>
-        <p class="archive-status" id="archive-status" aria-live="polite">ZIP files up to 100 MB. Your original export is not kept.</p>
+        <p class="archive-status" id="archive-status" aria-live="polite">ZIP files up to 100 MB. Your latest uploaded archive is encrypted and saved to your account.</p>
+        <a class="download-archive" id="download-archive" href="/api/archive" hidden>Download saved archive</a>
       </section>
 
       <section class="ride-stats" id="ride-stats" hidden>
@@ -260,7 +262,12 @@
             <circle cx="25" cy="48" r="17"></circle><circle cx="95" cy="48" r="17"></circle>
             <path d="M25 48 44 20l19 28H25Zm19-28h14m-6 0 24 28M39 20h-9m34 28h-8"></path>
           </svg>
-          <div><strong id="bike-summary">Choose your bike</strong><span>A little detail for your ride stats</span></div>
+          <img class="bike-profile-photo" id="bike-profile-photo" alt="" loading="lazy" referrerpolicy="no-referrer" hidden>
+          <div>
+            <strong id="bike-summary">Choose your bike</strong>
+            <span id="bike-image-status">A little detail for your ride stats</span>
+            <a class="bike-image-credit" id="bike-image-credit" target="_blank" rel="noopener noreferrer" hidden></a>
+          </div>
         </div>
         <form class="bike-profile-form" id="bike-profile-form">
           <label class="field-label" for="bike-type">BIKE TYPE</label>
@@ -277,6 +284,31 @@
           <button class="archive-button" type="submit">Save bike</button>
           <p class="schedule-hint" id="bike-profile-message" aria-live="polite"></p>
         </form>
+        <section class="bike-maintenance">
+          <div class="section-title"><span>TYRE DISTANCE</span><span>From imported rides</span></div>
+          <div class="tyre-tracking">
+            <article><span>FRONT TYRE</span><strong id="front-tyre-km">0 km</strong><small id="front-tyre-date">No replacement recorded</small><button type="button" data-replace-tyre="front">Reset front</button></article>
+            <article><span>REAR TYRE</span><strong id="rear-tyre-km">0 km</strong><small id="rear-tyre-date">No replacement recorded</small><button type="button" data-replace-tyre="rear">Reset rear</button></article>
+          </div>
+          <div class="section-title yearly-heading"><span>SERVICE LOG</span></div>
+          <form id="bike-service-form" class="bike-service-form">
+            <label class="field-label" for="service-date">SERVICE DATE</label>
+            <input class="schedule-input" id="service-date" type="date" required>
+            <label class="field-label schedule-label" for="service-type">SERVICE TYPE</label>
+            <select class="schedule-input" id="service-type" required>
+              <option value="Chain lubrication">Chain lubrication</option>
+              <option value="Brake adjustment">Brake adjustment</option>
+              <option value="Drivetrain cleaning">Drivetrain cleaning</option>
+              <option value="Tyre replacement">Tyre replacement</option>
+              <option value="Other">Other service</option>
+            </select>
+            <label class="field-label schedule-label" for="service-notes">NOTES</label>
+            <textarea class="auth-input" id="service-notes" maxlength="500" rows="2" placeholder="Optional details"></textarea>
+            <button class="archive-button" type="submit">Add service record</button>
+            <p class="schedule-hint" id="bike-service-message" role="status"></p>
+          </form>
+          <div id="bike-service-list" class="bike-service-list"></div>
+        </section>
         <div class="personal-stats-grid" id="personal-stats-grid"></div>
         <div class="section-title yearly-heading"><span>YEAR BY YEAR</span></div>
         <div class="yearly-stats" id="yearly-stats"></div>
@@ -333,8 +365,11 @@
       <button class="map-locate icon-button" id="map-locate" aria-label="Center map on my location" title="Center on my location">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M19.1 4.9l-2.1 2.1M7 17l-2.1 2.1M19.1 19.1 17 17M7 7 4.9 4.9"/></svg>
       </button>
+      <button class="map-fullscreen icon-button" id="map-fullscreen" type="button" aria-label="Toggle full-screen map" title="Full-screen map">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></svg>
+      </button>
       <div class="map-legend"><span class="legend-mark"></span><span>YOUR RIDES</span><span class="legend-divider"></span><span class="legend-route"></span><span>PLANNED ROUTE</span><span class="legend-divider"></span><span class="greenway-key legend-greenway"></span><span>GREENWAYS</span></div>
-      <div class="map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a> · Routing by OpenStreetMap · Greenway data © OSM</div>
+      <div class="map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a> · Basemap © <a href="https://carto.com/attributions" target="_blank" rel="noreferrer">CARTO</a> · Routing by OpenStreetMap</div>
       <div class="aircraft-attribution" id="aircraft-attribution" hidden>Live aircraft data · ADSB.lol</div>
       <section class="shared-route-view" id="shared-route-view" aria-label="Shared live route" hidden>
         <div class="shared-route-card">
@@ -358,10 +393,13 @@
         <div class="navigation-dashboard">
           <div class="navigation-dashboard-top">
             <div class="navigation-stat navigation-next-turn">
-              <span>REMAINING</span><strong id="navigation-distance">—</strong>
+              <span>DISTANCE LEFT</span><strong id="navigation-distance">—</strong>
             </div>
             <div class="navigation-stat">
               <span>ETA</span><strong id="navigation-eta">—</strong>
+            </div>
+            <div class="navigation-stat">
+              <span>TIME LEFT</span><strong id="navigation-time-left">—</strong>
             </div>
             <div class="navigation-stat">
               <span>SPEED</span><strong id="navigation-speed">—</strong>
@@ -410,17 +448,26 @@
     </div>
     <div class="eyebrow">A LITTLE TRANSPARENCY</div>
     <h2>Yours, all the way.</h2>
-    <p>Your account can only read its own rides; accounts are separated in storage and personal API responses are not publicly cached. If you create a route share link, anyone with that link can see the selected route, your current location while navigating, and your progress. It remains available until you choose Stop sharing; the last location stays visible after navigation ends. Treat the link as public. The site operator must protect the server and its database. We import only the Strava activities list and cycling tracks from your archive, not the separate profile, social, health, or privacy-zone files.</p>
-    <p>To plan a route, the app sends your chosen departure, stops, and arrival points to its bicycle-routing provider. Place search sends your search text to OpenStreetMap's Nominatim service; current weather for the map centre and route, sampled route elevations, and sunset times are requested from Open-Meteo; and map tiles reveal the displayed map area to OpenStreetMap. Greenway paths are mapped OpenStreetMap bicycle routes, so completeness depends on the community map data. Use of these external services is optional to your account but needed for those features.</p>
-    <p>Connect Strava to sync future rides, or import an archive snapshot. You can also sync manually any time.</p>
-    <p>Route estimates use your median moving speed from recent rides. They’re a guide, not a promise—and don’t include stops or traffic signals.</p>
+    <p>Your account can only read its own rides; accounts are separated in storage and personal API responses are not publicly cached. If you create a route share link, anyone with that link can see the selected route, your current location while navigating, and your progress. It remains available until you choose Stop sharing; the last location stays visible after navigation ends. Treat the link as public. The site operator must protect the server and its database. We import only the Strava activities list and cycling tracks from your archive, not the separate profile, social, health, or privacy-zone files. Your latest uploaded archive ZIP is encrypted and saved to your account until replaced or deleted.</p>
+    <p>To plan a route, the app sends your chosen departure, stops, and arrival points to its bicycle-routing provider. Place search sends your search text to OpenStreetMap's Nominatim service; current weather for the map centre and route, sampled route elevations, and sunset times are requested from Open-Meteo; and map tiles reveal the displayed map area to OpenStreetMap and CARTO. The map uses CARTO's light and dark basemaps with OpenStreetMap data. When you enter a bike make or model, AMVelo searches Wikimedia Commons and displays a relevant public image with its credit where available. Greenway paths are mapped OpenStreetMap bicycle routes, so completeness depends on the community map data. Use of these external services is optional to your account but needed for those features.</p>
+    <p>Import a newer Strava archive to refresh your ride history. Route estimates use your recent riding pace when available, or a typical 16 km/h cycling pace otherwise. They’re a guide, not a promise—and don’t include stops or traffic signals.</p>
+    <section class="about-section" aria-labelledby="about-heading">
+      <div class="eyebrow">ABOUT AMVELO</div>
+      <h2 id="about-heading">A calmer way to find your next ride.</h2>
+      <p>AMVelo helps cyclists plan routes, explore reachable places, and understand their ride history across Ireland.</p>
+      <p class="about-creator">Created by <strong>Arnold Mathew</strong></p>
+      <p>Built in Visual Studio Code · Powered by GitHub and Render</p>
+      <a class="about-featured-link" href="https://aeroam.onrender.com/" target="_blank" rel="noopener noreferrer">
+        <span><strong>Discover AeroAM</strong><small>Explore Arnold’s aviation project</small></span><span aria-hidden="true">↗</span>
+      </a>
+    </section>
     <button class="dialog-ok primary-button" id="dialog-ok">Got it</button>
   </dialog>
   <dialog class="info-dialog" id="delete-dialog">
     <button class="dialog-close icon-button small" id="delete-dialog-close" aria-label="Close">×</button>
     <div class="eyebrow">ACCOUNT AND DATA DELETION</div>
     <h2>Leave no tracks?</h2>
-    <p>This permanently deletes your account, imported rides, map traces, and saved Strava connection from this site. Your original Strava activities remain in Strava. Confirm your password to continue.</p>
+    <p>This permanently deletes your account, imported rides and archive, bike records, map traces, and saved preferences from this site. Your original Strava activities remain in Strava. Confirm your password to continue.</p>
     <form id="delete-account-form">
       <label class="field-label" for="delete-password">PASSWORD</label>
       <input class="auth-input" id="delete-password" type="password" autocomplete="current-password" required>

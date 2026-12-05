@@ -10,49 +10,55 @@ BACKGROUND = "#fbfcfa"       # light-theme --paper
 
 
 def draw_bike_icon(size, background=None, padding=0.1):
-    """Draw the AMVelo bike icon at the given size."""
-    canvas = Image.new("RGB", (size, size), background if background else (252, 252, 250))
-    draw = ImageDraw.Draw(canvas)
+    """Draw an anti-aliased AMVelo bike icon at the given size."""
+    supersample = 4
+    render_size = size * supersample
+    if background is None:
+        canvas = Image.new("RGBA", (render_size, render_size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        corner_radius = render_size * 18 / 64
+        draw.rounded_rectangle(
+            (0, 0, render_size - 1, render_size - 1),
+            radius=corner_radius,
+            fill=GREEN_BIKE,
+        )
+        foreground = (255, 255, 255)
+    else:
+        canvas = Image.new("RGB", (render_size, render_size), background)
+        draw = ImageDraw.Draw(canvas)
+        foreground = tuple(int(GREEN_BIKE[i:i+2], 16) for i in (1, 3, 5))
+    pad = render_size * padding
+    scale = (render_size - 2 * pad) / 64
 
-    scale = size / 32.0
-    pad = size * padding
-    inner = size - 2 * pad
-    s = inner / 32.0
+    def point(px, py):
+        return pad + px * scale, pad + py * scale
 
-    def x(val):
-        return pad + val * s
-
-    def y(val):
-        return pad + val * s
-
-    r = 5.5 * s
-    green = tuple(int(GREEN_BIKE[i:i+2], 16) for i in (1, 3, 5))
-
-    cx1, cy1 = x(8), y(22)
-    cx2, cy2 = x(24), y(22)
-
-    draw.ellipse([cx1 - r, cy1 - r, cx1 + r, cy1 + r], fill=green)
-    draw.ellipse([cx2 - r, cy2 - r, cx2 + r, cy2 + r], fill=green)
-
-    points = [
-        (8, 22), (14, 12), (20, 22), (8, 22),
-        (14, 12), (19, 12), (16, 12), (24, 22),
-    ]
-    scaled_points = [(x(px), y(py)) for px, py in points]
-    line_width = max(2, round(1.8 * s * scale))
-
-    draw.line([scaled_points[0], scaled_points[1]], fill=green, width=line_width, joint="curve")
-    draw.line([scaled_points[1], scaled_points[2]], fill=green, width=line_width, joint="curve")
-    draw.line([scaled_points[2], scaled_points[3]], fill=green, width=line_width, joint="curve")
-    draw.line([scaled_points[4], scaled_points[5]], fill=green, width=line_width, joint="curve")
-    draw.line([scaled_points[6], scaled_points[7]], fill=green, width=line_width, joint="curve")
-
-    hub_r = r * 0.25
-    hub_color = tuple(max(0, c - 30) for c in green)
-    draw.ellipse([cx1 - hub_r, cy1 - hub_r, cx1 + hub_r, cy1 + hub_r], fill=hub_color)
-    draw.ellipse([cx2 - hub_r, cy2 - hub_r, cx2 + hub_r, cy2 + hub_r], fill=hub_color)
-
-    return canvas
+    radius = 10.5 * scale
+    stroke = max(2, round(3 * scale))
+    front, rear = point(16, 43), point(48, 43)
+    for center in (front, rear):
+        draw.ellipse(
+            (center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius),
+            outline=foreground,
+            width=stroke,
+        )
+    frame = [(16, 43), (28, 23), (40, 43), (16, 43)]
+    draw.line([point(*item) for item in frame], fill=foreground, width=stroke, joint="curve")
+    draw.line(
+        [point(28, 23), point(38, 23), point(36, 23), point(48, 43)],
+        fill=foreground,
+        width=stroke,
+        joint="curve",
+    )
+    draw.ellipse(
+        (front[0] - stroke / 2, front[1] - stroke / 2, front[0] + stroke / 2, front[1] + stroke / 2),
+        fill=foreground,
+    )
+    draw.ellipse(
+        (rear[0] - stroke / 2, rear[1] - stroke / 2, rear[0] + stroke / 2, rear[1] + stroke / 2),
+        fill=foreground,
+    )
+    return canvas.resize((size, size), Image.LANCZOS)
 
 
 def draw_complete_logo(size):
@@ -84,14 +90,16 @@ def draw_complete_logo(size):
 
 
 def generate_svg_favicon():
-    """Generate the SVG favicon with a green bike icon on a light background."""
+    """Generate the high-resolution SVG favicon."""
     svg_content = f'''<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-  <rect width="32" height="32" fill="{BACKGROUND}"/>
-  <g fill="none" stroke="{GREEN_BIKE}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="8" cy="22" r="5.5" fill="none"/>
-    <circle cx="24" cy="22" r="5.5" fill="none"/>
-    <path d="m8 22 6-10 6 10H8Zm6-10h5m-3 0 8 10"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="18" fill="{GREEN_BIKE}"/>
+  <g fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="16" cy="43" r="10.5" stroke-width="3"/>
+    <circle cx="48" cy="43" r="10.5" stroke-width="3"/>
+    <path d="m16 43 12-20 12 20H16Zm12-20h10m-5 0 15 20" stroke-width="3"/>
+    <circle cx="16" cy="43" r="1.5" fill="#fff" stroke="none"/>
+    <circle cx="48" cy="43" r="1.5" fill="#fff" stroke="none"/>
   </g>
 </svg>'''
     svg_path = os.path.join(STATIC_DIR, "favicon.svg")

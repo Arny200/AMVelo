@@ -25,7 +25,6 @@ class AccountIsolationTests(unittest.TestCase):
         cls.temp_directory = tempfile.TemporaryDirectory()
         os.environ["BIKE_MAP_DATABASE"] = str(Path(cls.temp_directory.name) / "test.sqlite3")
         os.environ["SECRET_KEY"] = "test-secret-" + "x" * 40
-        os.environ["STRAVA_VERIFY_TOKEN"] = "test-webhook-token"
         SPEC.loader.exec_module(APPLICATION)
         APPLICATION.app.config.update(TESTING=True)
 
@@ -34,7 +33,6 @@ class AccountIsolationTests(unittest.TestCase):
         cls.temp_directory.cleanup()
         os.environ.pop("BIKE_MAP_DATABASE", None)
         os.environ.pop("SECRET_KEY", None)
-        os.environ.pop("STRAVA_VERIFY_TOKEN", None)
 
     def csrf(self, client) -> str:
         response = client.get("/api/csrf")
@@ -62,7 +60,7 @@ class AccountIsolationTests(unittest.TestCase):
 
     def test_anonymous_users_cannot_read_private_apis(self) -> None:
         client = APPLICATION.app.test_client()
-        for endpoint in ("/api/status", "/api/activities"):
+        for endpoint in ("/api/status", "/api/activities", "/api/preferences"):
             with self.subTest(endpoint=endpoint):
                 self.assertEqual(client.get(endpoint).status_code, 401)
         csrf = self.csrf(client)
@@ -80,6 +78,86 @@ class AccountIsolationTests(unittest.TestCase):
             ).status_code,
             400,
         )
+
+    def test_preferences_persist_and_are_scoped_to_the_account(self) -> None:
+        first = APPLICATION.app.test_client()
+        second = APPLICATION.app.test_client()
+        first_csrf = self.register(first)
+        self.register(second)
+
+        self.assertEqual(
+            first.get("/api/preferences").json,
+            {"theme": "light", "greenways_visible": True},
+        )
+        response = first.put(
+            "/api/preferences",
+            json={"theme": "dark", "greenways_visible": False},
+            headers={"X-CSRF-Token": first_csrf},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            first.get("/api/preferences").json,
+            {"theme": "dark", "greenways_visible": False},
+        )
+        self.assertEqual(
+            second.get("/api/preferences").json,
+            {"theme": "light", "greenways_visible": True},
+        )
+        invalid = first.put(
+            "/api/preferences",
+            json={"theme": "system", "greenways_visible": False},
+            headers={"X-CSRF-Token": first_csrf},
+        )
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_bike_image_search_returns_attributed_wikimedia_assets_only(self) -> None:
+        client = APPLICATION.app.test_client()
+        self.register(client)
+        with APPLICATION.bike_image_cache_guard:
+            APPLICATION.bike_image_cache.clear()
+        commons_result = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Trek Domane bicycle side profile.png",
+                        "imageinfo": [
+                            {
+                                "thumburl": "https://upload.wikimedia.org/example-bike.png",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Example",
+                                "extmetadata": {
+                                    "ImageDescription": {"value": "Trek Domane road bicycle side profile"},
+                                    "Artist": {"value": "Example artist"},
+                                    "LicenseShortName": {"value": "CC BY-SA"},
+                                },
+                            }
+                        ],
+                    },
+                    "2": {
+                        "title": "File:Trek Domane bicycle photo.jpg",
+                        "imageinfo": [
+                            {
+                                "thumburl": "https://example.test/untrusted.jpg",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Other",
+                            }
+                        ],
+                    },
+                }
+            }
+        }
+        with patch.object(APPLICATION, "request_json", return_value=commons_result):
+            response = client.get("/api/bike-image?q=Trek%20Domane")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json,
+            {
+                "image_url": "https://upload.wikimedia.org/example-bike.png",
+                "page_url": "https://commons.wikimedia.org/wiki/File:Example",
+                "alt": "Trek Domane road bicycle side profile",
+                "credit": "Example artist",
+                "license": "CC BY-SA",
+            },
+        )
+        self.assertEqual(client.get("/api/bike-image?q=").status_code, 400)
 
     def test_activity_ids_data_and_encrypted_routes_are_account_scoped(self) -> None:
         first = APPLICATION.app.test_client()
@@ -289,44 +367,16 @@ class AccountIsolationTests(unittest.TestCase):
             points = APPLICATION.track_from_fit(io.BytesIO(b"test-fit-data"))
         self.assertEqual(points, [(51.5, -0.1)])
 
-    def test_strava_webhook_uses_matching_accounts(self) -> None:
-        owner = APPLICATION.app.test_client()
-        other = APPLICATION.app.test_client()
-        self.register(owner)
-        self.register(other)
-        with owner.session_transaction() as state:
-            owner_id = state["user_id"]
-        with other.session_transaction() as state:
-            other_id = state["user_id"]
-        with APPLICATION.connect_db() as connection:
-            connection.execute(
-                "UPDATE users SET athlete_id = ?, access_token = ? WHERE id = ?",
-                ("athlete-test", APPLICATION.encrypt_private_data("token"), owner_id),
-            )
-        webhook_activity = {
-            "id": 88,
-            "type": "Ride",
-            "name": "Webhook ride",
-            "distance": 5000,
-            "moving_time": 900,
-            "average_speed": 5.55,
-            "start_date": "2025-02-03T12:00:00Z",
-            "map": {"summary_polyline": "encoded-private-route"},
-        }
-        event = {
-            "object_type": "activity",
-            "object_id": 88,
-            "aspect_type": "create",
-            "owner_id": "athlete-test",
-        }
-        with patch.object(APPLICATION, "strava_request", return_value=webhook_activity):
-            response = owner.post("/webhooks/strava", json=event)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(owner.get("/api/status").json["activity_count"], 1)
-        self.assertEqual(other.get("/api/status").json["activity_count"], 0)
-        event["aspect_type"] = "delete"
-        self.assertEqual(owner.post("/webhooks/strava", json=event).status_code, 200)
-        self.assertEqual(owner.get("/api/status").json["activity_count"], 0)
+    def test_strava_oauth_and_sync_endpoints_are_removed(self) -> None:
+        client = APPLICATION.app.test_client()
+        csrf = self.csrf(client)
+        self.assertEqual(client.get("/auth/strava").status_code, 404)
+        self.assertEqual(client.get("/auth/strava/callback").status_code, 404)
+        self.assertEqual(client.get("/webhooks/strava").status_code, 404)
+        self.assertEqual(
+            client.post("/api/sync", headers={"X-CSRF-Token": csrf}).status_code,
+            404,
+        )
 
     def test_personalized_route_requires_session_and_uses_own_speed(self) -> None:
         owner = APPLICATION.app.test_client()
@@ -401,6 +451,38 @@ class AccountIsolationTests(unittest.TestCase):
             "most scenic",
             [category.lower() for route in response.json["routes"] for category in route["categories"]],
         )
+
+    def test_route_planning_uses_default_pace_without_imported_history(self) -> None:
+        client = APPLICATION.app.test_client()
+        csrf = self.register(client)
+        route_response = {
+            "code": "Ok",
+            "routes": [
+                {
+                    "distance": 16_000,
+                    "duration": 3_600,
+                    "legs": [{"steps": []}],
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[-6.26, 53.35], [-6.20, 53.38]],
+                    },
+                }
+            ],
+        }
+        with patch.object(APPLICATION, "request_json", return_value=route_response):
+            response = client.post(
+                "/api/route",
+                json={
+                    "start": {"lat": 53.35, "lon": -6.26},
+                    "destination": {"lat": 53.38, "lon": -6.20},
+                },
+                headers={"X-CSRF-Token": csrf},
+            )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["pace_source"], "default cycling estimate")
+        self.assertEqual(response.json["personal_speed_kmh"], 16)
+        self.assertEqual(response.json["personal_seconds"], 3_600)
+        self.assertEqual(response.json["activity_count"], 0)
 
     def test_route_alternatives_stops_and_return_trip_use_personal_speed(self) -> None:
         owner = APPLICATION.app.test_client()
@@ -851,6 +933,49 @@ class AccountIsolationTests(unittest.TestCase):
         )
         self.assertEqual(invalid_place.status_code, 400)
 
+    def test_bike_service_and_tyre_records_are_account_scoped(self) -> None:
+        owner = APPLICATION.app.test_client()
+        other = APPLICATION.app.test_client()
+        owner_csrf = self.register(owner)
+        other_csrf = self.register(other)
+        created = owner.post(
+            "/api/bike-services",
+            json={
+                "service_date": "2026-11-15",
+                "service_type": "Chain lubrication",
+                "notes": "Cleaned and lubricated",
+            },
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(created.status_code, 201, created.json)
+        service_id = created.json["id"]
+        owner_records = owner.get("/api/bike-maintenance").json
+        self.assertEqual(owner_records["services"][0]["service_type"], "Chain lubrication")
+        self.assertEqual(other.get("/api/bike-maintenance").json["services"], [])
+        self.assertEqual(
+            other.delete(
+                f"/api/bike-services/{service_id}",
+                headers={"X-CSRF-Token": other_csrf},
+            ).status_code,
+            404,
+        )
+        replaced = owner.put(
+            "/api/bike-tyres",
+            json={"tyre": "front", "replacement_date": "2026-12-01"},
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(replaced.status_code, 200, replaced.json)
+        tyre_data = owner.get("/api/bike-maintenance").json["tyres"]
+        self.assertEqual(tyre_data["front_replaced_at"], "2026-12-01")
+        self.assertIsNone(tyre_data["rear_replaced_at"])
+        self.assertEqual(tyre_data["front_km"], 0)
+        invalid = owner.put(
+            "/api/bike-tyres",
+            json={"tyre": "both", "replacement_date": "2026-12-01"},
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        self.assertEqual(invalid.status_code, 400)
+
     def test_elevation_profile_reports_ascent_descent_and_sample_gradients(self) -> None:
         client = APPLICATION.app.test_client()
         csrf = self.register(client)
@@ -913,6 +1038,39 @@ class AccountIsolationTests(unittest.TestCase):
         self.assertEqual(response.json["places"][0]["outbound_km"], 10)
         self.assertEqual(response.json["places"][0]["return_km"], 11)
         self.assertEqual(requests.call_count, 2)
+
+    def test_reachable_places_use_default_pace_and_retry_overpass_mirror(self) -> None:
+        client = APPLICATION.app.test_client()
+        csrf = self.register(client)
+        place_data = {
+            "elements": [
+                {"lat": 53.36, "lon": -6.25, "tags": {"name": "Nearby", "place": "town"}}
+            ]
+        }
+        route_distances = {"distances": [[None, 3_000], [3_000, None]]}
+        with patch.object(
+            APPLICATION,
+            "request_json",
+            side_effect=[
+                APPLICATION.URLError("primary Overpass is unavailable"),
+                place_data,
+                route_distances,
+            ],
+        ) as requests:
+            response = client.post(
+                "/api/reachable-places",
+                json={
+                    "start": {"lat": 53.35, "lon": -6.26},
+                    "duration_minutes": 60,
+                },
+                headers={"X-CSRF-Token": csrf},
+            )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["pace_source"], "default estimate")
+        self.assertEqual(response.json["personal_speed_kmh"], 16)
+        self.assertEqual(response.json["places"][0]["label"], "Nearby")
+        self.assertEqual(requests.call_count, 3)
+        self.assertIn("overpass.kumi.systems", requests.call_args_list[1].args[0])
 
     def test_password_reset_endpoints_are_removed(self) -> None:
         client = APPLICATION.app.test_client()

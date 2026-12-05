@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import statistics
 import threading
+import time
 import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -29,17 +30,24 @@ from xml.etree import ElementTree
 
 import fitdecode
 from cryptography.fernet import Fernet, InvalidToken
-from flask import Flask, g, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, g, jsonify, request, send_file, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DATABASE_PATH = Path(
-    os.environ.get("BIKE_MAP_DATABASE", str(BASE_DIR / "instance" / "rides.sqlite3"))
-)
-STRAVA_API = "https://www.strava.com/api/v3"
-STRAVA_AUTHORIZE = "https://www.strava.com/oauth/authorize"
-STRAVA_TOKEN = "https://www.strava.com/oauth/token"
+render_deployment = os.environ.get("RENDER", "").lower() in {"1", "true", "yes"}
+database_setting = os.environ.get("BIKE_MAP_DATABASE")
+if database_setting:
+    DATABASE_PATH = Path(database_setting)
+elif render_deployment:
+    DATABASE_PATH = Path(os.environ.get("RENDER_DISK_PATH", "/var/data")) / "rides.sqlite3"
+else:
+    DATABASE_PATH = BASE_DIR / "instance" / "rides.sqlite3"
+if render_deployment and not DATABASE_PATH.parent.is_dir():
+    raise RuntimeError(
+        "Render needs a persistent disk mounted at RENDER_DISK_PATH (default /var/data); "
+        "set BIKE_MAP_DATABASE to a file on that disk."
+    )
 BIKE_ROUTER = "https://routing.openstreetmap.de/routed-bike/route/v1/driving"
 IRELAND_BOUNDARY_GEOJSON = BASE_DIR / "static" / "ireland-boundary.geojson"
 IRELAND_ISLAND_BOUNDARY = tuple(
@@ -53,6 +61,7 @@ MAX_ARCHIVE_FILES = 5000
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 500 * 1024 * 1024
 MAX_ACTIVITY_TRACK_BYTES = 20 * 1024 * 1024
 MAX_ROUTE_STOPS = 5
+DEFAULT_CYCLING_SPEED_MPS = 16 / 3.6
 MAX_FAILED_LOGINS = 10
 LOGIN_WINDOW_SECONDS = 15 * 60
 CYCLING_TYPES = {
@@ -109,14 +118,16 @@ PRIVATE_DATA_CIPHER = Fernet(
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("personal-bike-map")
-sync_locks: dict[int, threading.Lock] = {}
-sync_locks_guard = threading.Lock()
 import_locks: dict[int, threading.Lock] = {}
 import_locks_guard = threading.Lock()
 login_attempts: dict[str, list[float]] = {}
 login_attempts_guard = threading.Lock()
 aircraft_request_times: dict[str, float] = {}
 aircraft_request_guard = threading.Lock()
+explore_place_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+explore_place_cache_guard = threading.Lock()
+bike_image_cache: dict[str, tuple[float, dict[str, str] | None]] = {}
+bike_image_cache_guard = threading.Lock()
 
 
 def utc_now() -> str:
@@ -145,14 +156,6 @@ def initialize_database() -> None:
                 email TEXT NOT NULL COLLATE NOCASE UNIQUE,
                 password_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                athlete_id TEXT UNIQUE,
-                athlete_name TEXT NOT NULL DEFAULT '',
-                access_token TEXT NOT NULL DEFAULT '',
-                refresh_token TEXT NOT NULL DEFAULT '',
-                expires_at INTEGER NOT NULL DEFAULT 0,
-                last_sync_at TEXT NOT NULL DEFAULT '',
-                sync_state TEXT NOT NULL DEFAULT 'idle',
-                sync_error TEXT NOT NULL DEFAULT '',
                 archive_imported_at TEXT NOT NULL DEFAULT '',
                 import_state TEXT NOT NULL DEFAULT 'idle',
                 import_error TEXT NOT NULL DEFAULT ''
@@ -199,6 +202,15 @@ def initialize_database() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS user_preferences (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                theme TEXT NOT NULL DEFAULT 'light',
+                greenways_visible INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS route_shares (
                 token_hash TEXT PRIMARY KEY,
                 token_cipher TEXT NOT NULL,
@@ -208,6 +220,37 @@ def initialize_database() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 route_updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bike_service_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                service_date TEXT NOT NULL,
+                service_type TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bike_tyres (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                front_replaced_at TEXT,
+                rear_replaced_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS archive_uploads (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                filename TEXT NOT NULL,
+                encrypted_content BLOB NOT NULL,
+                imported_at TEXT NOT NULL
             )
             """
         )
@@ -245,6 +288,23 @@ def _migrate_legacy_data(connection: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         )
     }
+    if "users" in old_tables:
+        user_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(users)")
+        }
+        legacy_strava_values = {
+            "athlete_id": None,
+            "athlete_name": "",
+            "access_token": "",
+            "refresh_token": "",
+            "expires_at": 0,
+            "last_sync_at": "",
+            "sync_state": "idle",
+            "sync_error": "",
+        }
+        for column, empty_value in legacy_strava_values.items():
+            if column in user_columns:
+                connection.execute(f"UPDATE users SET {column} = ?", (empty_value,))
     if "settings" in old_tables:
         settings_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(settings)")
@@ -894,43 +954,6 @@ def import_archive(user_id: int, archive: zipfile.ZipFile) -> dict[str, int]:
     return {"imported": imported, "skipped": skipped}
 
 
-def strava_token(user: sqlite3.Row) -> str:
-    if not user["access_token"] or not user["refresh_token"]:
-        raise ValueError("Connect Strava before requesting activities.")
-    if int(user["expires_at"]) <= int(datetime.now(timezone.utc).timestamp()) + 60:
-        client_id = os.environ.get("STRAVA_CLIENT_ID")
-        client_secret = os.environ.get("STRAVA_CLIENT_SECRET")
-        if not client_id or not client_secret:
-            raise ValueError("Strava API credentials are not configured.")
-        result = request_json(
-            STRAVA_TOKEN,
-            method="POST",
-            form={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "grant_type": "refresh_token",
-                "refresh_token": decrypt_private_data(user["refresh_token"]),
-            },
-        )
-        if not isinstance(result, dict) or "access_token" not in result:
-            raise ValueError("Strava returned an invalid token refresh response.")
-        with connect_db() as connection:
-            connection.execute(
-                """
-                UPDATE users SET access_token = ?, refresh_token = ?, expires_at = ?
-                WHERE id = ?
-                """,
-                (
-                    encrypt_private_data(str(result["access_token"])),
-                    encrypt_private_data(str(result.get("refresh_token"))),
-                    int(result["expires_at"]),
-                    int(user["id"]),
-                ),
-            )
-        return str(result["access_token"])
-    return decrypt_private_data(user["access_token"])
-
-
 def request_json(
     url: str,
     *,
@@ -948,17 +971,6 @@ def request_json(
     req = Request(url, data=body, headers=request_headers, method=method)
     with urlopen(req, timeout=25) as response:
         return json.loads(response.read().decode("utf-8"))
-
-
-def strava_request(user_id: int, path: str, params: dict[str, str | int] | None = None) -> Any:
-    user = get_user(user_id)
-    if user is None:
-        raise ValueError("The Strava account owner no longer exists.")
-    return request_json(
-        f"{STRAVA_API}/{path.lstrip('/')}",
-        params=params,
-        headers={"Authorization": f"Bearer {strava_token(user)}"},
-    )
 
 
 def save_activity(user_id: int, activity: dict[str, Any]) -> bool:
@@ -1001,87 +1013,18 @@ def save_activity(user_id: int, activity: dict[str, Any]) -> bool:
     return True
 
 
-def sync_activities(user_id: int, full_history: bool = False) -> int:
-    user = get_user(user_id)
-    if user is None:
-        raise ValueError("The account no longer exists.")
-    last_sync = user["last_sync_at"]
-    if not full_history and last_sync:
-        synced = datetime.fromisoformat(last_sync)
-        after = int((synced - timedelta(days=1)).timestamp())
-    else:
-        after = None
-    total = 0
-    page = 1
-    while True:
-        params: dict[str, str | int] = {"per_page": 200, "page": page}
-        if after is not None:
-            params["after"] = after
-        activities = strava_request(user_id, "athlete/activities", params)
-        if not isinstance(activities, list):
-            raise ValueError("Strava returned an invalid activities response.")
-        for activity in activities:
-            if isinstance(activity, dict) and save_activity(user_id, activity):
-                total += 1
-        if len(activities) < 200:
-            break
-        page += 1
-    with connect_db() as connection:
-        connection.execute(
-            """
-            UPDATE users SET last_sync_at = ?, sync_state = 'ready', sync_error = ''
-            WHERE id = ?
-            """,
-            (utc_now(), user_id),
-        )
-    return total
-
-
-def account_lock(user_id: int, locks: dict[int, threading.Lock], guard: threading.Lock) -> threading.Lock:
+def account_lock(
+    user_id: int,
+    locks: dict[int, threading.Lock],
+    guard: threading.Lock,
+) -> threading.Lock:
     with guard:
         if user_id not in locks:
             locks[user_id] = threading.Lock()
         return locks[user_id]
 
 
-def run_sync(user_id: int, full_history: bool, lock: threading.Lock) -> None:
-    try:
-        with connect_db() as connection:
-            connection.execute(
-                "UPDATE users SET sync_state = 'syncing', sync_error = '' WHERE id = ?",
-                (user_id,),
-            )
-        imported = sync_activities(user_id, full_history)
-        logger.info("Strava sync completed for account %s: %s activities processed", user_id, imported)
-    except (HTTPError, URLError, TimeoutError, ValueError, KeyError) as error:
-        logger.exception("Strava activity sync failed for account %s", user_id)
-        with connect_db() as connection:
-            connection.execute(
-                "UPDATE users SET sync_state = 'error', sync_error = ? WHERE id = ?",
-                (str(error)[:300], user_id),
-            )
-    finally:
-        lock.release()
-
-
-def start_sync(user_id: int, full_history: bool = False) -> bool:
-    lock = account_lock(user_id, sync_locks, sync_locks_guard)
-    if not lock.acquire(blocking=False):
-        return False
-    try:
-        threading.Thread(
-            target=run_sync,
-            args=(user_id, full_history, lock),
-            name=f"strava-sync-{user_id}",
-            daemon=True,
-        ).start()
-    except RuntimeError:
-        lock.release()
-        raise
-    return True
-
-
-def personal_speed(user_id: int) -> tuple[float | None, int, str]:
+def personal_speed(user_id: int) -> tuple[float, int, str]:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=365)).isoformat()
     with connect_db() as connection:
         count = int(
@@ -1106,7 +1049,32 @@ def personal_speed(user_id: int) -> tuple[float | None, int, str]:
     if len(speeds) < 3:
         speeds = [float(row["average_speed"]) for row in historical]
         pace_source = "all imported rides"
-    return (statistics.median(speeds) if speeds else None, count, pace_source)
+    if speeds:
+        return statistics.median(speeds), count, pace_source
+    return DEFAULT_CYCLING_SPEED_MPS, count, "default cycling estimate"
+
+
+def nearby_places_from_cache(cache_key: str) -> dict[str, Any] | None:
+    now = datetime.now(timezone.utc).timestamp()
+    with explore_place_cache_guard:
+        cached = explore_place_cache.get(cache_key)
+        if cached and now - cached[0] < 900:
+            return cached[1]
+        explore_place_cache.pop(cache_key, None)
+    return None
+
+
+def cache_nearby_places(cache_key: str, result: dict[str, Any]) -> None:
+    now = datetime.now(timezone.utc).timestamp()
+    with explore_place_cache_guard:
+        explore_place_cache.update(
+            {
+                key: value
+                for key, value in explore_place_cache.items()
+                if now - value[0] < 900
+            }
+        )
+        explore_place_cache[cache_key] = (now, result)
 
 
 def sample_route_coordinates(
@@ -1264,7 +1232,7 @@ def validate_credentials(body: Any) -> tuple[str, str] | None:
 
 @app.before_request
 def protect_requests():
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.path != "/webhooks/strava":
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         if not require_csrf():
             return error_response("Request security check failed. Refresh the page and try again.", 400)
     if request.path.startswith("/api/") or request.path.startswith("/auth/"):
@@ -1676,16 +1644,18 @@ def api_status():
             """,
             (g.user_id,),
         ).fetchone()
+        saved_archive = connection.execute(
+            "SELECT 1 FROM archive_uploads WHERE user_id = ?", (g.user_id,)
+        ).fetchone()
     distance_m = float(totals["distance"])
     moving_time = int(totals["moving_time"])
     return jsonify(
         {
             "authenticated": True,
             "email": user["email"],
-            "connected": bool(user["access_token"]),
             "has_activities": count > 0,
-            "athlete_name": user["athlete_name"],
             "activity_count": count,
+            "has_saved_archive": saved_archive is not None,
             "distance_km": round(distance_m / 1000, 1),
             "moving_hours": round(moving_time / 3600, 1),
             "average_speed_kmh": round(distance_m / moving_time * 3.6, 1)
@@ -1694,14 +1664,53 @@ def api_status():
             "personal_speed_kmh": round(speed * 3.6, 1) if speed else None,
             "bike_type": user["bike_type"],
             "bike_model": user["bike_model"],
-            "last_sync_at": user["last_sync_at"] or None,
-            "sync_state": user["sync_state"],
-            "sync_error": user["sync_error"],
             "archive_imported_at": user["archive_imported_at"] or None,
             "import_state": user["import_state"],
             "import_error": user["import_error"],
         }
     )
+
+
+@app.get("/api/preferences")
+@login_required
+def api_get_preferences():
+    with connect_db() as connection:
+        preferences = connection.execute(
+            "SELECT theme, greenways_visible FROM user_preferences WHERE user_id = ?",
+            (g.user_id,),
+        ).fetchone()
+    return jsonify(
+        {
+            "theme": preferences["theme"] if preferences else "light",
+            "greenways_visible": bool(preferences["greenways_visible"])
+            if preferences
+            else True,
+        }
+    )
+
+
+@app.put("/api/preferences")
+@login_required
+def api_update_preferences():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return error_response("Send appearance and map preferences as JSON.", 400)
+    theme = body.get("theme")
+    greenways_visible = body.get("greenways_visible")
+    if theme not in {"light", "dark"} or not isinstance(greenways_visible, bool):
+        return error_response("Choose a valid map theme and greenways setting.", 400)
+    with connect_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_preferences (user_id, theme, greenways_visible)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                theme = excluded.theme,
+                greenways_visible = excluded.greenways_visible
+            """,
+            (g.user_id, theme, int(greenways_visible)),
+        )
+    return jsonify({"theme": theme, "greenways_visible": greenways_visible})
 
 
 @app.get("/api/stats")
@@ -1819,6 +1828,271 @@ def api_update_profile():
     return jsonify({"bike_type": bike_type, "bike_model": bike_model.strip()})
 
 
+def clean_commons_metadata(value: Any, limit: int = 180) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", "", value)).strip()[:limit]
+
+
+@app.get("/api/bike-image")
+@login_required
+def api_bike_image():
+    model = " ".join(request.args.get("q", "").split())
+    if not model or len(model) > 80:
+        return error_response("Enter a bike make or model under 80 characters.", 400)
+    cache_key = model.casefold()
+    now = time.monotonic()
+    with bike_image_cache_guard:
+        cached = bike_image_cache.get(cache_key)
+        if cached and now - cached[0] < 6 * 60 * 60:
+            if cached[1] is None:
+                return error_response("No suitable public bike image was found.", 404)
+            return jsonify(cached[1])
+
+    try:
+        result = request_json(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"{model} bicycle",
+                "gsrnamespace": 6,
+                "gsrlimit": 15,
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "iiurlwidth": 480,
+                "format": "json",
+            },
+            headers={"User-Agent": "AMVelo/1.0 (bike image search)"},
+        )
+    except (HTTPError, URLError, TimeoutError, ValueError) as error:
+        logger.exception("Could not search Wikimedia Commons for a bike image")
+        return error_response(f"Bike image search is unavailable: {error}", 502)
+    pages = result.get("query", {}).get("pages", {}) if isinstance(result, dict) else {}
+    model_terms = {
+        term.casefold()
+        for term in re.findall(r"[a-zA-Z0-9]+", model)
+        if len(term) > 2 and term.casefold() not in {"bike", "bicycle", "cycle"}
+    }
+    candidates: list[tuple[int, dict[str, str]]] = []
+    if isinstance(pages, dict):
+        for page in pages.values():
+            if not isinstance(page, dict):
+                continue
+            image_info = page.get("imageinfo")
+            if not isinstance(image_info, list) or not image_info or not isinstance(image_info[0], dict):
+                continue
+            info = image_info[0]
+            image_url = info.get("thumburl")
+            page_url = info.get("descriptionurl")
+            if not isinstance(image_url, str) or not isinstance(page_url, str):
+                continue
+            try:
+                image_host = urlsplit(image_url).hostname
+                page_host = urlsplit(page_url).hostname
+            except ValueError:
+                continue
+            if image_host != "upload.wikimedia.org" or page_host != "commons.wikimedia.org":
+                continue
+            metadata = info.get("extmetadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+            title = clean_commons_metadata(page.get("title", ""))
+            description = clean_commons_metadata(
+                metadata.get("ImageDescription", {}).get("value", "")
+                if isinstance(metadata.get("ImageDescription"), dict)
+                else ""
+            )
+            searchable = f"{title} {description}".casefold()
+            bike_terms = {"bike", "bicycle", "cycling", "cycle"}
+            if not any(term in searchable for term in bike_terms):
+                continue
+            matching_model_terms = sum(term in searchable for term in model_terms)
+            if model_terms and not matching_model_terms:
+                continue
+            score = matching_model_terms * 10
+            if any(term in searchable for term in ("side view", "side profile", "profile")):
+                score += 3
+            if any(term in searchable for term in ("transparent", ".png")):
+                score += 2
+            title_lower = title.casefold()
+            if title_lower.endswith(".svg"):
+                continue
+            candidates.append(
+                (
+                    score,
+                    {
+                        "image_url": image_url,
+                        "page_url": page_url,
+                        "alt": description or title,
+                        "credit": clean_commons_metadata(
+                            metadata.get("Artist", {}).get("value", "")
+                            if isinstance(metadata.get("Artist"), dict)
+                            else "",
+                            100,
+                        ),
+                        "license": clean_commons_metadata(
+                            metadata.get("LicenseShortName", {}).get("value", "")
+                            if isinstance(metadata.get("LicenseShortName"), dict)
+                            else "",
+                            60,
+                        ),
+                    },
+                )
+            )
+    selected = max(candidates, key=lambda item: item[0])[1] if candidates else None
+    with bike_image_cache_guard:
+        bike_image_cache[cache_key] = (time.monotonic(), selected)
+    if selected is None:
+        return error_response("No suitable public bike image was found.", 404)
+    response = jsonify(selected)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def valid_iso_date(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return None
+
+
+@app.get("/api/bike-maintenance")
+@login_required
+def api_bike_maintenance():
+    with connect_db() as connection:
+        services = connection.execute(
+            """
+            SELECT id, service_date, service_type, notes
+            FROM bike_service_records WHERE user_id = ?
+            ORDER BY service_date DESC, id DESC LIMIT 200
+            """,
+            (g.user_id,),
+        ).fetchall()
+        tyres = connection.execute(
+            "SELECT front_replaced_at, rear_replaced_at FROM bike_tyres WHERE user_id = ?",
+            (g.user_id,),
+        ).fetchone()
+        front_date = tyres["front_replaced_at"] if tyres else None
+        rear_date = tyres["rear_replaced_at"] if tyres else None
+        front_distance = connection.execute(
+            """
+            SELECT COALESCE(SUM(distance), 0) FROM activities
+            WHERE user_id = ? AND (? IS NULL OR substr(start_date, 1, 10) >= ?)
+            """,
+            (g.user_id, front_date, front_date),
+        ).fetchone()[0]
+        rear_distance = connection.execute(
+            """
+            SELECT COALESCE(SUM(distance), 0) FROM activities
+            WHERE user_id = ? AND (? IS NULL OR substr(start_date, 1, 10) >= ?)
+            """,
+            (g.user_id, rear_date, rear_date),
+        ).fetchone()[0]
+    return jsonify(
+        {
+            "services": [
+                {
+                    "id": int(row["id"]),
+                    "service_date": row["service_date"],
+                    "service_type": row["service_type"],
+                    "notes": row["notes"],
+                }
+                for row in services
+            ],
+            "tyres": {
+                "front_km": round(float(front_distance) / 1000, 1),
+                "rear_km": round(float(rear_distance) / 1000, 1),
+                "front_replaced_at": front_date,
+                "rear_replaced_at": rear_date,
+            },
+        }
+    )
+
+
+@app.post("/api/bike-services")
+@login_required
+def api_add_bike_service():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return error_response("Send a service date, type, and optional notes.", 400)
+    service_date = valid_iso_date(body.get("service_date"))
+    service_type = body.get("service_type")
+    notes = body.get("notes", "")
+    if (
+        service_date is None
+        or not isinstance(service_type, str)
+        or not service_type.strip()
+        or len(service_type.strip()) > 60
+        or not isinstance(notes, str)
+        or len(notes.strip()) > 500
+    ):
+        return error_response("Enter a valid service date, type, and notes under 500 characters.", 400)
+    with connect_db() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO bike_service_records (user_id, service_date, service_type, notes, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (g.user_id, service_date, service_type.strip(), notes.strip(), utc_now()),
+        )
+    return jsonify(
+        {
+            "id": int(cursor.lastrowid),
+            "service_date": service_date,
+            "service_type": service_type.strip(),
+            "notes": notes.strip(),
+        }
+    ), 201
+
+
+@app.delete("/api/bike-services/<int:service_id>")
+@login_required
+def api_delete_bike_service(service_id: int):
+    with connect_db() as connection:
+        deleted = connection.execute(
+            "DELETE FROM bike_service_records WHERE id = ? AND user_id = ?",
+            (service_id, g.user_id),
+        )
+    if deleted.rowcount == 0:
+        return error_response("Service record not found.", 404)
+    return jsonify({"deleted": True})
+
+
+@app.put("/api/bike-tyres")
+@login_required
+def api_replace_bike_tyre():
+    body = request.get_json(silent=True)
+    tyre = body.get("tyre") if isinstance(body, dict) else None
+    column = {
+        "front": "front_replaced_at",
+        "rear": "rear_replaced_at",
+    }.get(tyre)
+    replacement_date = valid_iso_date(body.get("replacement_date")) if isinstance(body, dict) else None
+    if column is None or replacement_date is None:
+        return error_response("Choose a tyre and a valid replacement date.", 400)
+    with connect_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO bike_tyres (user_id, front_replaced_at, rear_replaced_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                front_replaced_at = CASE WHEN ? = 'front' THEN excluded.front_replaced_at ELSE bike_tyres.front_replaced_at END,
+                rear_replaced_at = CASE WHEN ? = 'rear' THEN excluded.rear_replaced_at ELSE bike_tyres.rear_replaced_at END
+            """,
+            (
+                g.user_id,
+                replacement_date if tyre == "front" else None,
+                replacement_date if tyre == "rear" else None,
+                tyre,
+                tyre,
+            ),
+        )
+    return jsonify({"tyre": tyre, "replacement_date": replacement_date})
+
+
 @app.get("/api/favorites")
 @login_required
 def api_favorites():
@@ -1919,25 +2193,43 @@ def api_reachable_places():
         return error_response("Choose a departure point on the island of Ireland.", 400)
     if not 15 <= duration_minutes <= 720:
         return error_response("Choose a round-trip duration between 15 minutes and 12 hours.", 400)
-    speed, _, _ = personal_speed(g.user_id)
-    if speed is None:
-        return error_response("Import Strava rides to personalize destination estimates.", 409)
+    speed, activity_count, _ = personal_speed(g.user_id)
     search_radius_m = min(100_000, speed * duration_minutes * 60 / 2 * 0.9)
+    cache_key = hashlib.sha256(
+        f"{latitude:.4f}:{longitude:.4f}:{duration_minutes}:{speed:.4f}".encode()
+    ).hexdigest()
+    cached_result = nearby_places_from_cache(cache_key)
+    if cached_result is not None:
+        return jsonify(cached_result)
     query = (
         f'[out:json][timeout:20];node["place"~"city|town|village"]'
         f"(around:{round(search_radius_m)},{latitude:.5f},{longitude:.5f});"
         "out body;"
     )
-    try:
-        place_result = request_json(
-            "https://overpass-api.de/api/interpreter",
-            method="POST",
-            form={"data": query},
-            headers={"User-Agent": "AMVelo/1.0 (personalized bike distance explorer)"},
+    place_result = None
+    for endpoint in (
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.nchc.org.tw/api/interpreter",
+    ):
+        try:
+            response_data = request_json(
+                endpoint,
+                method="POST",
+                form={"data": query},
+                headers={"User-Agent": "AMVelo/1.0 (personalized bike distance explorer)"},
+            )
+        except (HTTPError, URLError, TimeoutError, ValueError):
+            logger.warning("Nearby place search failed at %s", endpoint, exc_info=True)
+            continue
+        if isinstance(response_data, dict) and isinstance(response_data.get("elements"), list):
+            place_result = response_data
+            break
+    if place_result is None:
+        return error_response(
+            "Nearby places are temporarily unavailable. Please try again in a moment.",
+            502,
         )
-    except (HTTPError, URLError, TimeoutError, ValueError) as error:
-        logger.exception("Could not search nearby Irish towns for the duration explorer")
-        return error_response(f"Nearby place search is unavailable: {error}", 502)
     if not isinstance(place_result, dict) or not isinstance(place_result.get("elements"), list):
         return error_response("The nearby place search returned invalid data.", 502)
     candidates: list[dict[str, Any]] = []
@@ -1972,7 +2264,14 @@ def api_reachable_places():
         )
     candidates = sorted(candidates, key=lambda place: place["straight_distance_m"])[:35]
     if not candidates:
-        return jsonify({"places": [], "personal_speed_kmh": round(speed * 3.6, 1)})
+        empty_result = {
+            "places": [],
+            "personal_speed_kmh": round(speed * 3.6, 1),
+            "pace_source": "historical rides" if activity_count else "default estimate",
+            "duration_minutes": duration_minutes,
+        }
+        cache_nearby_places(cache_key, empty_result)
+        return jsonify(empty_result)
     coordinates = [(longitude, latitude)] + [
         (place["lon"], place["lat"]) for place in candidates
     ]
@@ -2022,14 +2321,15 @@ def api_reachable_places():
             }
         )
     places.sort(key=lambda place: (place["round_trip_minutes"], place["label"].casefold()))
-    response = jsonify(
-        {
-            "places": places[:20],
-            "personal_speed_kmh": round(speed * 3.6, 1),
-            "duration_minutes": duration_minutes,
-            "search_radius_km": round(search_radius_m / 1000, 1),
-        }
-    )
+    result_payload = {
+        "places": places[:20],
+        "personal_speed_kmh": round(speed * 3.6, 1),
+        "pace_source": "historical rides" if activity_count else "default estimate",
+        "duration_minutes": duration_minutes,
+        "search_radius_km": round(search_radius_m / 1000, 1),
+    }
+    cache_nearby_places(cache_key, result_payload)
+    response = jsonify(result_payload)
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -2044,19 +2344,6 @@ def api_delete_account():
         return error_response("Your account is no longer available.", 401)
     if not isinstance(password, str) or not check_password_hash(user["password_hash"], password):
         return error_response("The password did not match. Your account was not deleted.", 403)
-    if user["access_token"]:
-        try:
-            request_json(
-                f"{STRAVA_API}/oauth/deauthorize",
-                method="POST",
-                form={"access_token": decrypt_private_data(user["access_token"])},
-            )
-        except (HTTPError, URLError, TimeoutError, ValueError):
-            logger.exception("Could not revoke a user's Strava authorization during account deletion")
-            return error_response(
-                "Strava access could not be revoked, so the account was not deleted. Revoke AMVelo from Strava and try again.",
-                502,
-            )
     with connect_db() as connection:
         connection.execute("DELETE FROM users WHERE id = ?", (g.user_id,))
     session.clear()
@@ -2100,11 +2387,14 @@ def api_archive():
         return error_response("Choose the ZIP file containing your Strava export.", 400)
     if Path(uploaded.filename).suffix.lower() != ".zip":
         return error_response("Upload a .zip file containing your Strava export.", 400)
+    archive_contents = uploaded.stream.read(MAX_ARCHIVE_BYTES + 1)
+    if len(archive_contents) > MAX_ARCHIVE_BYTES:
+        return error_response("The Strava archive is larger than the 100 MB upload limit.", 413)
     lock = account_lock(g.user_id, import_locks, import_locks_guard)
     if not lock.acquire(blocking=False):
         return error_response("An archive import is already running for this account.", 409)
     try:
-        archive = zipfile.ZipFile(uploaded.stream)
+        archive = zipfile.ZipFile(io.BytesIO(archive_contents))
         with archive:
             outcome = import_archive(g.user_id, archive)
     except (zipfile.BadZipFile, EOFError, csv.Error, UnicodeDecodeError, ValueError) as error:
@@ -2119,119 +2409,53 @@ def api_archive():
         return error_response("Could not read the uploaded archive.", 400)
     finally:
         lock.release()
+    filename = uploaded.filename.replace("\\", "/").rsplit("/", 1)[-1][:150]
+    with connect_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO archive_uploads (user_id, filename, encrypted_content, imported_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                filename = excluded.filename,
+                encrypted_content = excluded.encrypted_content,
+                imported_at = excluded.imported_at
+            """,
+            (
+                g.user_id,
+                filename,
+                PRIVATE_DATA_CIPHER.encrypt(archive_contents),
+                utc_now(),
+            ),
+        )
     response = jsonify({"status": "ready", **outcome})
     response.headers["Cache-Control"] = "no-store"
     return response
 
 
-@app.get("/auth/strava")
+@app.get("/api/archive")
 @login_required
-def strava_login():
-    client_id = os.environ.get("STRAVA_CLIENT_ID")
-    if not client_id:
-        return error_response("The site owner has not configured Strava API access.", 503)
-    callback = os.environ.get("STRAVA_REDIRECT_URI")
-    if public_deployment and not callback:
-        return error_response("The site owner has not configured the secure Strava callback URL.", 503)
-    state = secrets.token_urlsafe(32)
-    session["oauth_state"] = state
-    if not callback:
-        callback = f"{request.url_root.rstrip('/')}/auth/strava/callback"
-    return redirect(
-        f"{STRAVA_AUTHORIZE}?{urlencode({
-            'client_id': client_id,
-            'response_type': 'code',
-            'redirect_uri': callback,
-            'approval_prompt': 'auto',
-            'scope': 'read,activity:read_all',
-            'state': state,
-        })}"
+def api_download_archive():
+    with connect_db() as connection:
+        saved = connection.execute(
+            "SELECT filename, encrypted_content FROM archive_uploads WHERE user_id = ?",
+            (g.user_id,),
+        ).fetchone()
+    if saved is None:
+        return error_response("You have not saved a Strava archive.", 404)
+    try:
+        content = PRIVATE_DATA_CIPHER.decrypt(saved["encrypted_content"])
+    except InvalidToken:
+        logger.exception("Could not decrypt a saved Strava archive")
+        return error_response("The saved archive cannot be decrypted; restore the original SECRET_KEY.", 500)
+    response = send_file(
+        io.BytesIO(content),
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name=saved["filename"],
+        max_age=0,
     )
-
-
-@app.get("/auth/strava/callback")
-@login_required
-def strava_callback():
-    expected_state = session.pop("oauth_state", None)
-    if not expected_state or not secrets.compare_digest(
-        expected_state, request.args.get("state", "")
-    ):
-        return error_response("Strava authorization state did not match. Try again.", 400)
-    if request.args.get("error"):
-        return error_response("Strava authorization was declined.", 400)
-    code = request.args.get("code")
-    client_id = os.environ.get("STRAVA_CLIENT_ID")
-    client_secret = os.environ.get("STRAVA_CLIENT_SECRET")
-    if not code or not client_id or not client_secret:
-        return error_response("The Strava authorization response was incomplete.", 400)
-    try:
-        result = request_json(
-            STRAVA_TOKEN,
-            method="POST",
-            form={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "code": code,
-                "grant_type": "authorization_code",
-            },
-        )
-    except (HTTPError, URLError, TimeoutError) as error:
-        logger.exception("Strava token exchange failed")
-        return error_response(f"Could not connect to Strava: {error}", 502)
-    if not isinstance(result, dict) or "access_token" not in result:
-        return error_response("Strava returned an invalid authorization response.", 502)
-    athlete = result.get("athlete") or {}
-    client_strava_id = str(athlete.get("id", ""))
-    try:
-        with connect_db() as connection:
-            existing_owner = connection.execute(
-                "SELECT id FROM users WHERE athlete_id = ? AND id != ?",
-                (client_strava_id, g.user_id),
-            ).fetchone()
-            if existing_owner:
-                return error_response(
-                    "That Strava account is already linked to another site account.",
-                    409,
-                )
-            connection.execute(
-                """
-                UPDATE users SET access_token = ?, refresh_token = ?, expires_at = ?,
-                    athlete_id = ?, athlete_name = ?, sync_state = 'syncing', sync_error = ''
-                WHERE id = ?
-                """,
-                (
-                    encrypt_private_data(str(result["access_token"])),
-                    encrypt_private_data(str(result.get("refresh_token", ""))),
-                    int(result.get("expires_at", 0)),
-                    client_strava_id,
-                    " ".join(
-                        part
-                        for part in (
-                            str(athlete.get("firstname") or "").strip(),
-                            str(athlete.get("lastname") or "").strip(),
-                        )
-                        if part
-                    ),
-                    g.user_id,
-                ),
-            )
-    except sqlite3.IntegrityError:
-        return error_response(
-            "That Strava account is already linked to another site account.", 409
-        )
-    start_sync(g.user_id, full_history=True)
-    return redirect("/?connected=1")
-
-
-@app.post("/api/sync")
-@login_required
-def api_sync():
-    user = get_user(g.user_id)
-    if user is None or not user["access_token"]:
-        return error_response("Connect Strava before syncing new activities.", 409)
-    if not start_sync(g.user_id):
-        return error_response("A Strava sync is already in progress.", 409)
-    return jsonify({"status": "syncing"}), 202
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/api/elevation-profile")
@@ -2292,11 +2516,6 @@ def api_route():
     if not isinstance(return_trip, bool):
         return error_response("The return-trip option must be true or false.", 400)
     speed, count, pace_source = personal_speed(g.user_id)
-    if speed is None:
-        return error_response(
-            "Import your Strava archive or connect Strava to personalize a route.",
-            409,
-        )
     coordinates = ";".join(f"{longitude},{latitude}" for latitude, longitude in route_points)
     route_params = {
         "alternatives": "3",
@@ -2428,66 +2647,6 @@ def api_route():
     )
     response.headers["Cache-Control"] = "no-store"
     return response
-
-
-@app.route("/webhooks/strava", methods=["GET", "POST"])
-def strava_webhook():
-    verify_token = os.environ.get("STRAVA_VERIFY_TOKEN")
-    if not verify_token:
-        return error_response("Strava webhook is not configured.", 503)
-    if request.method == "GET":
-        challenge = request.args.get("hub.challenge", "")
-        supplied_token = request.args.get("hub.verify_token", "")
-        if (
-            request.args.get("hub.mode") != "subscribe"
-            or not challenge
-            or not secrets.compare_digest(verify_token, supplied_token)
-        ):
-            return error_response("Invalid webhook verification request.", 403)
-        return jsonify({"hub.challenge": challenge})
-    event = request.get_json(silent=True)
-    if not isinstance(event, dict):
-        return error_response("Webhook payload must be a JSON object.", 400)
-    if event.get("object_type") != "activity":
-        return jsonify({"status": "ignored"})
-    athlete_id = str(event.get("owner_id", ""))
-    activity_id = event.get("object_id")
-    aspect = event.get("aspect_type")
-    if not athlete_id or not activity_id or aspect not in {"create", "update", "delete"}:
-        return error_response("Webhook activity event is incomplete.", 400)
-    with connect_db() as connection:
-        owner = connection.execute(
-            "SELECT id FROM users WHERE athlete_id = ?", (athlete_id,)
-        ).fetchone()
-    if owner is None:
-        return jsonify({"status": "ignored"})
-    user_id = int(owner["id"])
-    if aspect == "delete":
-        with connect_db() as connection:
-            connection.execute(
-                "DELETE FROM activities WHERE user_id = ? AND id = ?",
-                (user_id, str(activity_id)),
-            )
-        return jsonify({"status": "deleted"})
-    try:
-        activity = strava_request(user_id, f"activities/{int(activity_id)}")
-    except (HTTPError, URLError, TimeoutError, ValueError) as error:
-        logger.exception("Could not retrieve the activity from a Strava webhook")
-        return error_response(f"Could not retrieve the Strava activity: {error}", 502)
-    if not isinstance(activity, dict):
-        return error_response("Strava returned an invalid activity response.", 502)
-    if not save_activity(user_id, activity):
-        with connect_db() as connection:
-            connection.execute(
-                "DELETE FROM activities WHERE user_id = ? AND id = ?",
-                (user_id, str(activity_id)),
-            )
-    with connect_db() as connection:
-        connection.execute(
-            "UPDATE users SET last_sync_at = ?, sync_state = 'ready' WHERE id = ?",
-            (utc_now(), user_id),
-        )
-    return jsonify({"status": "updated"})
 
 
 initialize_database()

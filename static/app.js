@@ -1,4 +1,5 @@
 const initialTheme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+let greenwaysVisiblePreference = true;
 const sharedRouteToken = location.pathname.match(/^\/share\/([A-Za-z0-9_-]+)$/)?.[1] || null;
 const boundaryResponse = await fetch("/static/ireland-boundary.geojson");
 if (!boundaryResponse.ok) {
@@ -24,6 +25,8 @@ let mapWeatherTimer = null;
 let mapWeatherRequestId = 0;
 let lastMapWeatherKey = "";
 const mapWeatherCache = new Map();
+let bikeImageRequestId = 0;
+let bikeImageModel = null;
 function greenwayLineStyle() {
   return {
     color: getComputedStyle(document.documentElement).getPropertyValue("--greenway").trim(),
@@ -44,13 +47,26 @@ const map = L.map("map", {
 });
 map.fitBounds(irelandBounds.pad(0.08), { padding: [24, 24], maxZoom: 7 });
 L.control.zoom({ position: "bottomright" }).addTo(map);
-L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 19,
-  updateWhenZooming: false,
-  updateWhenIdle: true,
-  keepBuffer: 4,
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-}).addTo(map);
+const mapBaseLayers = {
+  light: L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+    subdomains: "abcd",
+    maxZoom: 20,
+    updateWhenZooming: false,
+    updateWhenIdle: true,
+    keepBuffer: 3,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+  }),
+  dark: L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+    subdomains: "abcd",
+    maxZoom: 20,
+    updateWhenZooming: false,
+    updateWhenIdle: true,
+    keepBuffer: 3,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+  }),
+};
+let activeMapBaseLayer = mapBaseLayers[initialTheme];
+activeMapBaseLayer.addTo(map);
 const coastlineMask = L.polygon(
   [
     [[45, -20], [65, -20], [65, 5], [45, 5]],
@@ -76,6 +92,12 @@ map.on("zoomend", () => greenwaysLayer.setStyle(greenwayLineStyle()));
 
 function setTheme(theme, savePreference = true) {
   const dark = theme === "dark";
+  const nextMapBaseLayer = mapBaseLayers[dark ? "dark" : "light"];
+  if (activeMapBaseLayer !== nextMapBaseLayer) {
+    map.removeLayer(activeMapBaseLayer);
+    activeMapBaseLayer = nextMapBaseLayer;
+    activeMapBaseLayer.addTo(map);
+  }
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
   document.querySelector('meta[name="theme-color"]').content = dark ? "#111916" : "#fbfcfa";
@@ -102,13 +124,14 @@ function setTheme(theme, savePreference = true) {
     } catch (error) {
       console.warn("Could not save the map appearance preference.", error);
     }
+    if (statusData) void savePreferences();
   }
 }
 
 const ridesLayer = L.layerGroup();
 const aircraftLayer = L.layerGroup();
 const aircraftMarkers = new Map();
-let ridesVisible = true;
+let ridesVisible = false;
 let aircraftVisible = false;
 let aircraftPollTimer = null;
 let aircraftMapRefreshTimer = null;
@@ -133,6 +156,10 @@ let stops = [];
 let activePlaceField = null;
 let pendingMapField = null;
 let routeOptions = [];
+const MAX_MANUAL_ROUTE_WAYPOINTS = 5;
+let manualRoutePicking = false;
+let manualRoutePoints = [];
+let manualRouteMarkers = [];
 let returnRoute = null;
 let selectedRouteId = null;
 let routeRequestId = 0;
@@ -187,6 +214,7 @@ setTheme(initialTheme, false);
 const greenwaysToggle = $("greenways-toggle");
 greenwaysToggle.addEventListener("click", () => {
   const visible = !map.hasLayer(greenwaysLayer);
+  greenwaysVisiblePreference = visible;
   if (visible) greenwaysLayer.addTo(map);
   else map.removeLayer(greenwaysLayer);
   greenwaysToggle.setAttribute("aria-pressed", String(visible));
@@ -195,6 +223,12 @@ greenwaysToggle.addEventListener("click", () => {
     visible ? "Hide mapped Irish greenways" : "Show mapped Irish greenways",
   );
   greenwaysToggle.title = visible ? "Hide mapped Irish greenways" : "Show mapped Irish greenways";
+  try {
+    localStorage.setItem("cadence-greenways-visible", String(visible));
+  } catch (error) {
+    console.warn("Could not save the greenways display preference.", error);
+  }
+  if (statusData) void savePreferences();
 });
 async function loadGreenways() {
   try {
@@ -207,7 +241,7 @@ async function loadGreenways() {
       throw new Error("The greenways map data contains no routes.");
     }
     greenwaysLayer.addData(greenways);
-    greenwaysLayer.addTo(map);
+    if (greenwaysVisiblePreference) greenwaysLayer.addTo(map);
     greenwaysToggle.disabled = false;
   } catch (error) {
     greenwaysToggle.disabled = true;
@@ -291,6 +325,21 @@ async function fetchJson(url, options) {
     throw error;
   }
   return data;
+}
+
+async function savePreferences() {
+  try {
+    await fetchJson("/api/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+        greenways_visible: greenwaysVisiblePreference,
+      }),
+    });
+  } catch (error) {
+    console.error("Could not save your account preferences.", error);
+  }
 }
 
 async function loadCsrfToken() {
@@ -592,8 +641,7 @@ function updateRouteButton() {
     routeRequestPending ||
     !origin ||
     !destination ||
-    stops.some((stop) => !stop.point) ||
-    !statusData?.has_activities;
+    stops.some((stop) => !stop.point);
   $("clear-origin").hidden = !originInput.value;
   $("clear-destination").hidden = !destinationInput.value;
   $("save-origin-favorite").hidden = !originField.point;
@@ -622,22 +670,6 @@ function formatRelativeDate(dateText) {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-function showSyncState(data) {
-  const isSyncing = data.sync_state === "syncing";
-  const isError = data.sync_state === "error";
-  $("sync-label").textContent = isSyncing
-    ? "Syncing ride history"
-    : isError
-      ? (data.sync_error || "Sync needs attention")
-      : `Updated ${formatRelativeDate(data.last_sync_at)}`;
-  const dot = document.querySelector(".sync-dot");
-  dot.classList.toggle("syncing", isSyncing);
-  dot.classList.toggle("error", isError);
-  $("sync-button").disabled = isSyncing;
-  $("sync-button").textContent = isSyncing ? "Working…" : "Sync now";
-  if (isSyncing) setMapStatus("Bringing your ride history onto the map");
-}
-
 function renderStatus(data) {
   statusData = data;
   $("auth-card").hidden = true;
@@ -652,41 +684,46 @@ function renderStatus(data) {
   $("bike-model").value = data.bike_model || "";
   renderBikeProfile(data.bike_type || "road", data.bike_model || "");
   $("sync-date").textContent = formatRelativeDate(data.last_sync_at || data.archive_imported_at);
-  if (data.connected) {
-    $("connection-title").textContent = data.athlete_name
-      ? `Riding with ${data.athlete_name}`
-      : "Strava connected";
-    $("connection-copy").textContent = "Your history is shaping every estimate.";
-    $("connect-button").hidden = true;
-    $("sync-details").hidden = false;
-    showSyncState(data);
-  } else {
-    $("connection-title").textContent = data.activity_count
-      ? "Your Strava archive is ready."
-      : "Your rides, your rhythm.";
-    $("connection-copy").textContent = data.connected
-      ? "Your history is shaping every estimate."
-      : "Import your archive or connect Strava to get started.";
-    $("connect-button").hidden = false;
-    $("sync-details").hidden = true;
-  }
+  $("download-archive").hidden = !data.has_saved_archive;
   $("archive-status").classList.toggle("error", Boolean(data.import_error));
   $("archive-status").textContent = data.import_state === "syncing"
     ? "Importing your private ride history…"
     : data.import_error
       ? data.import_error
       : data.archive_imported_at
-        ? `Archive imported ${formatRelativeDate(data.archive_imported_at)}. Re-import to include newer rides.`
-        : "ZIP files up to 100 MB. Your original export is not kept.";
+      ? `Archive imported ${formatRelativeDate(data.archive_imported_at)}. Your encrypted ZIP is saved with your account.`
+      : "ZIP files up to 100 MB. Import to save an encrypted copy to your account.";
   if (data.activity_count) {
     setMapStatus(`${data.activity_count.toLocaleString()} rides in your private map`);
     if (!destination) setRouteHint("Choose an arrival point and your rides will do the rest.");
   } else {
-    setMapStatus(data.connected ? "Your Strava ride history is syncing" : "Your private map is ready");
-    setRouteHint("Import your Strava archive or connect Strava to get started.");
+    setMapStatus("Your private map is ready");
+    setRouteHint("Plan with a typical cycling pace, or import ride history for a personalized estimate.");
   }
   updateRouteButton();
   void loadFavorites();
+}
+
+function applyPreferences(preferences) {
+  greenwaysVisiblePreference = preferences.greenways_visible;
+  const visible = greenwaysVisiblePreference;
+  if (greenwaysLayer.getLayers().length) {
+    if (visible) greenwaysLayer.addTo(map);
+    else map.removeLayer(greenwaysLayer);
+  }
+  greenwaysToggle.setAttribute("aria-pressed", String(visible));
+  greenwaysToggle.setAttribute(
+    "aria-label",
+    visible ? "Hide mapped Irish greenways" : "Show mapped Irish greenways",
+  );
+  greenwaysToggle.title = visible ? "Hide mapped Irish greenways" : "Show mapped Irish greenways";
+  setTheme(preferences.theme, false);
+  try {
+    localStorage.setItem("cadence-theme", preferences.theme);
+    localStorage.setItem("cadence-greenways-visible", String(visible));
+  } catch (error) {
+    console.warn("Could not cache your map preferences locally.", error);
+  }
 }
 
 function renderBikeProfile(type, model) {
@@ -701,6 +738,56 @@ function renderBikeProfile(type, model) {
     city: "City / hybrid bike",
     other: "My bike",
   }[type] || "My bike";
+  void loadBikeImage(model.trim());
+}
+
+async function loadBikeImage(model) {
+  const image = $("bike-profile-image");
+  const photo = $("bike-profile-photo");
+  const credit = $("bike-image-credit");
+  const status = $("bike-image-status");
+  if (bikeImageModel === model) return;
+  bikeImageModel = model;
+  const requestId = ++bikeImageRequestId;
+  photo.hidden = true;
+  image.hidden = false;
+  credit.hidden = true;
+  credit.removeAttribute("href");
+  photo.removeAttribute("src");
+  if (!model) {
+    status.textContent = "A little detail for your ride stats";
+    return;
+  }
+  status.textContent = "Looking for a bike image…";
+  try {
+    const result = await fetchJson(`/api/bike-image?q=${encodeURIComponent(model)}`);
+    if (requestId !== bikeImageRequestId) return;
+    photo.alt = result.alt || `${model} bicycle`;
+    photo.onload = () => {
+      if (requestId !== bikeImageRequestId) return;
+      photo.hidden = false;
+      image.hidden = true;
+      const attribution = [result.credit, result.license].filter(Boolean).join(" · ");
+      credit.textContent = attribution ? `Image: ${attribution}` : "Image on Wikimedia Commons";
+      credit.href = result.page_url;
+      credit.hidden = false;
+      status.textContent = "Image from Wikimedia Commons";
+    };
+    photo.onerror = () => {
+      if (requestId !== bikeImageRequestId) return;
+      photo.hidden = true;
+      image.hidden = false;
+      status.textContent = "Bike image unavailable; showing the AMVelo icon.";
+      console.error("The selected Wikimedia Commons bike image could not be loaded.");
+    };
+    photo.src = result.image_url;
+  } catch (error) {
+    if (requestId !== bikeImageRequestId) return;
+    status.textContent = error.status === 404
+      ? "No suitable public image found; showing the AMVelo icon."
+      : "Bike image search failed; showing the AMVelo icon.";
+    if (error.status !== 404) console.error("Could not retrieve a bike image.", error);
+  }
 }
 
 function setWorkspaceView(viewId) {
@@ -715,6 +802,7 @@ function setWorkspaceView(viewId) {
     page.classList.toggle("active", selected);
   }
   if (viewId === "stats-view") void loadPersonalStats();
+  if (viewId === "stats-view") void loadBikeMaintenance();
   if (viewId === "explore-view") updateExploreButton();
   requestAnimationFrame(() => map.invalidateSize());
 }
@@ -722,9 +810,9 @@ function setWorkspaceView(viewId) {
 function updateExploreButton() {
   const button = $("explore-button");
   if (!button) return;
-  button.disabled = !origin || !statusData?.has_activities;
+  button.disabled = !origin || routeRequestPending;
   $("explore-hint").textContent = origin
-    ? "Places are ranked by your Strava-based round-trip time estimate."
+    ? "Find nearby places with a typical cycling pace; uploaded rides personalize the estimate."
     : "Choose a departure point on the Plan ride tab first.";
 }
 
@@ -735,7 +823,7 @@ async function exploreReachablePlaces() {
   button.disabled = true;
   button.querySelector("span:first-child").textContent = "Finding places…";
   results.replaceChildren();
-  $("explore-hint").textContent = "Searching nearby places and estimating both directions at your usual pace…";
+  $("explore-hint").textContent = "Searching nearby places and estimating both directions…";
   try {
     const response = await fetchJson("/api/reachable-places", {
       method: "POST",
@@ -750,7 +838,9 @@ async function exploreReachablePlaces() {
       $("explore-hint").textContent = `No places fit within ${response.duration_minutes} minutes at your typical ${response.personal_speed_kmh} km/h pace. Try a longer ride time.`;
       return;
     }
-    $("explore-hint").textContent = `Round-trip estimates use your typical ${response.personal_speed_kmh} km/h Strava pace.`;
+    $("explore-hint").textContent = response.pace_source === "historical rides"
+      ? `Round-trip estimates use your typical ${response.personal_speed_kmh} km/h pace from your rides.`
+      : `Round-trip estimates use a typical cycling pace of ${response.personal_speed_kmh} km/h.`;
     for (const place of response.places) {
       const item = document.createElement("article");
       item.className = "explore-place";
@@ -779,7 +869,7 @@ async function exploreReachablePlaces() {
     $("explore-hint").textContent = error.message;
     $("explore-hint").classList.add("error");
   } finally {
-    button.disabled = !origin || !statusData?.has_activities;
+    button.disabled = !origin || routeRequestPending;
     button.querySelector("span:first-child").textContent = "Find reachable places";
   }
 }
@@ -860,6 +950,102 @@ async function saveBikeProfile(event) {
     $("bike-profile-message").textContent = error.message;
   } finally {
     button.disabled = false;
+  }
+}
+
+function formatServiceDate(value) {
+  const date = new Date(`${value}T00:00:00`);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString();
+}
+
+function renderBikeMaintenance(data) {
+  const tyres = data.tyres;
+  $("front-tyre-km").textContent = `${tyres.front_km.toLocaleString()} km`;
+  $("rear-tyre-km").textContent = `${tyres.rear_km.toLocaleString()} km`;
+  $("front-tyre-date").textContent = tyres.front_replaced_at
+    ? `Replaced ${formatServiceDate(tyres.front_replaced_at)}`
+    : "No replacement recorded";
+  $("rear-tyre-date").textContent = tyres.rear_replaced_at
+    ? `Replaced ${formatServiceDate(tyres.rear_replaced_at)}`
+    : "No replacement recorded";
+  const list = $("bike-service-list");
+  list.replaceChildren(...data.services.map((service) => {
+    const row = document.createElement("article");
+    row.className = "bike-service-entry";
+    const copy = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = service.service_type;
+    const detail = document.createElement("span");
+    detail.textContent = `${formatServiceDate(service.service_date)}${service.notes ? ` · ${service.notes}` : ""}`;
+    copy.append(title, detail);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${service.service_type} service record`);
+    remove.addEventListener("click", () => void deleteBikeService(service.id));
+    row.append(copy, remove);
+    return row;
+  }));
+}
+
+async function loadBikeMaintenance() {
+  try {
+    const data = await fetchJson("/api/bike-maintenance");
+    renderBikeMaintenance(data);
+  } catch (error) {
+    $("bike-service-message").textContent = error.message;
+  }
+}
+
+async function addBikeService(event) {
+  event.preventDefault();
+  const button = $("bike-service-form").querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    await fetchJson("/api/bike-services", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service_date: $("service-date").value,
+        service_type: $("service-type").value,
+        notes: $("service-notes").value,
+      }),
+    });
+    $("service-notes").value = "";
+    $("bike-service-message").textContent = "Service saved to your bike history.";
+    await loadBikeMaintenance();
+  } catch (error) {
+    $("bike-service-message").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function deleteBikeService(serviceId) {
+  try {
+    await fetchJson(`/api/bike-services/${serviceId}`, { method: "DELETE" });
+    await loadBikeMaintenance();
+  } catch (error) {
+    $("bike-service-message").textContent = error.message;
+  }
+}
+
+async function replaceTyre(tyre) {
+  const label = tyre === "front" ? "front" : "rear";
+  if (!confirm(`Reset ${label} tyre mileage from today?`)) return;
+  try {
+    await fetchJson("/api/bike-tyres", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tyre,
+        replacement_date: new Date().toISOString().slice(0, 10),
+      }),
+    });
+    $("bike-service-message").textContent = `${label[0].toUpperCase()}${label.slice(1)} tyre mileage reset.`;
+    await loadBikeMaintenance();
+  } catch (error) {
+    $("bike-service-message").textContent = error.message;
   }
 }
 
@@ -974,8 +1160,12 @@ function renderSignedOut() {
 
 async function loadStatus() {
   try {
-    const data = await fetchJson("/api/status");
+    const [data, preferences] = await Promise.all([
+      fetchJson("/api/status"),
+      fetchJson("/api/preferences"),
+    ]);
     renderStatus(data);
+    applyPreferences(preferences);
     if (data.activity_count) await loadRides();
     await loadRouteShares();
   } catch (error) {
@@ -1145,6 +1335,30 @@ function scheduleAircraftRefresh() {
   }, 700);
 }
 
+async function toggleMapFullscreen() {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+      return;
+    }
+    if (document.documentElement.requestFullscreen && document.fullscreenEnabled) {
+      await document.documentElement.requestFullscreen();
+    } else {
+      document.body.classList.toggle("map-fullscreen-mode");
+    }
+  } catch (error) {
+    console.warn("Native full-screen is unavailable; using the map view instead.", error);
+    document.body.classList.toggle("map-fullscreen-mode");
+  } finally {
+    requestAnimationFrame(() => map.invalidateSize());
+  }
+}
+
+document.addEventListener("fullscreenchange", () => {
+  document.body.classList.toggle("map-fullscreen-mode", Boolean(document.fullscreenElement));
+  requestAnimationFrame(() => map.invalidateSize());
+});
+
 $("brand").addEventListener("click", (event) => {
   event.preventDefault();
   if (aircraftVisible) {
@@ -1156,15 +1370,51 @@ $("brand").addEventListener("click", (event) => {
   logoClickCount += 1;
   clearTimeout(logoClickTimer);
   logoClickTimer = setTimeout(() => {
+    if (logoClickCount === 2) void toggleMapFullscreen();
+    else if (logoClickCount >= 3) setAircraftVisible(true);
     logoClickCount = 0;
-  }, 1500);
-  if (logoClickCount >= 3) {
-    logoClickCount = 0;
-    clearTimeout(logoClickTimer);
-    setAircraftVisible(true);
-  }
+  }, 400);
 });
 map.on("moveend zoomend", scheduleAircraftRefresh);
+
+function clearManualWaypoints() {
+  for (const marker of manualRouteMarkers) marker.remove();
+  manualRouteMarkers = [];
+  manualRoutePoints = [];
+  manualRoutePicking = false;
+  map.getContainer().style.cursor = pendingMapField ? "crosshair" : "";
+  const controls = $("manual-route-controls");
+  if (controls) controls.hidden = true;
+  const button = $("manual-route-button");
+  if (button) button.textContent = "Add manual route waypoints";
+  const count = $("manual-route-count");
+  if (count) count.textContent = "0 waypoints added";
+}
+
+function addManualRouteWaypoint(point) {
+  if (!isOnIrelandIsland(point.lat, point.lng)) {
+    setRouteHint("Manual waypoints must be on the island of Ireland.", true);
+    return;
+  }
+  const remainingSlots = MAX_MANUAL_ROUTE_WAYPOINTS - stops.length;
+  if (manualRoutePoints.length >= remainingSlots) {
+    setRouteHint(`You can add up to ${remainingSlots} manual waypoints to this route.`, true);
+    return;
+  }
+  manualRoutePoints.push({ lat: point.lat, lon: point.lng });
+  const marker = L.circleMarker(point, {
+    radius: 6,
+    color: "#fff",
+    weight: 2,
+    fillColor: "#c19858",
+    fillOpacity: 1,
+  }).addTo(map);
+  marker.bindTooltip(`Waypoint ${manualRoutePoints.length}`, { direction: "top" });
+  manualRouteMarkers.push(marker);
+  $("manual-route-count").textContent =
+    `${manualRoutePoints.length} ${manualRoutePoints.length === 1 ? "waypoint" : "waypoints"} added`;
+  $("manual-route-finish").disabled = false;
+}
 
 function clearRouteDisplay() {
   routeRequestId += 1;
@@ -1179,6 +1429,7 @@ function clearRouteDisplay() {
   $("departure-clock").disabled = false;
   $("departure-label").textContent = "DEPARTURE TIME";
   $("route-options").replaceChildren();
+  clearManualWaypoints();
   $("route-gradient").hidden = true;
   $("gradient-chart").replaceChildren();
   $("route-result").hidden = true;
@@ -1205,6 +1456,15 @@ function updatePlaceValue(field, point, label) {
     icon: markerIcon(markerKind),
     zIndexOffset: field.role === "origin" ? 700 : 800,
   }).addTo(map);
+  const markerLabel = field.role === "origin"
+    ? "Start"
+    : field.role === "destination"
+      ? "End"
+      : "Stop";
+  field.marker.bindTooltip(markerLabel, {
+    direction: "top",
+    offset: [0, -8],
+  });
   if (field.role === "origin") {
     origin = field.point;
     originMarker = field.marker;
@@ -1611,6 +1871,7 @@ function initializeScheduleInputs() {
 }
 
 initializeScheduleInputs();
+$("service-date").value = new Date().toISOString().slice(0, 10);
 
 let clockTarget = null;
 let clockHour = 17;
@@ -1902,14 +2163,72 @@ function drawSelectedRoute(option) {
       lineCap: "round",
       lineJoin: "round",
     }),
-    L.polyline(outbound.map(([lon, lat]) => [lat, lon]), {
+  ];
+  const profile = option.elevation_profile;
+  if (Array.isArray(profile) && profile.length >= 2 && outbound.length > 1) {
+    const cumulativeMeters = [0];
+    for (let index = 1; index < outbound.length; index += 1) {
+      cumulativeMeters.push(
+        cumulativeMeters[index - 1] +
+        metersBetweenCoordinates(
+          [outbound[index - 1][0], outbound[index - 1][1]],
+          [outbound[index][0], outbound[index][1]],
+        ),
+      );
+    }
+    const routeLengthKm = cumulativeMeters[cumulativeMeters.length - 1] / 1000;
+    const colorForGradient = (gradient) => {
+      if (gradient <= -1) return "#4288c5";
+      if (gradient < 1) return "#438966";
+      if (gradient < 4) return "#d6a542";
+      return "#d85b4b";
+    };
+    const gradientAtDistance = (distanceKm) => {
+      let index = 0;
+      while (index < profile.length - 1 && profile[index + 1].distance_km < distanceKm) {
+        index += 1;
+      }
+      return Number(profile[index].gradient_percent) || 0;
+    };
+    let activeColor = colorForGradient(gradientAtDistance(0));
+    let activeCoordinates = [[outbound[0][1], outbound[0][0]]];
+    for (let index = 1; index < outbound.length; index += 1) {
+      const midpointKm = routeLengthKm
+        ? (cumulativeMeters[index - 1] + cumulativeMeters[index]) / 2000
+        : 0;
+      const color = colorForGradient(gradientAtDistance(midpointKm));
+      const next = [outbound[index][1], outbound[index][0]];
+      if (color !== activeColor && activeCoordinates.length > 1) {
+        layers.push(L.polyline(activeCoordinates, {
+          color: activeColor,
+          weight: 4,
+          opacity: 0.98,
+          lineCap: "round",
+          lineJoin: "round",
+        }));
+        activeCoordinates = [activeCoordinates[activeCoordinates.length - 1]];
+        activeColor = color;
+      }
+      activeCoordinates.push(next);
+    }
+    if (activeCoordinates.length > 1) {
+      layers.push(L.polyline(activeCoordinates, {
+        color: activeColor,
+        weight: 4,
+        opacity: 0.98,
+        lineCap: "round",
+        lineJoin: "round",
+      }));
+    }
+  } else {
+    layers.push(L.polyline(outbound.map(([lon, lat]) => [lat, lon]), {
       color: "#355f4a",
       weight: 4,
       opacity: 0.95,
       lineCap: "round",
       lineJoin: "round",
-    }),
-  ];
+    }));
+  }
   const returnCoordinates = returnRoute?.geometry?.coordinates || [];
   if (returnCoordinates.length > 1) {
     layers.push(
@@ -2031,7 +2350,9 @@ async function updateRouteSchedule(option) {
   const scheduleId = ++scheduleRequestId;
   const paceBasis = option.history_route
     ? `your median moving time across ${option.history_ride_count} matching ${option.history_ride_count === 1 ? "ride" : "rides"}`
-    : `your ${statusData.activity_count.toLocaleString()} imported rides (${statusData.personal_speed_kmh} km/h typical pace)`;
+    : statusData.activity_count
+      ? `your ${statusData.activity_count.toLocaleString()} imported rides (${statusData.personal_speed_kmh} km/h typical pace)`
+      : `a typical cycling pace (${statusData.personal_speed_kmh} km/h)`;
   const comfortSeconds = Number($("comfort-margin").value) * 60;
   const outboundSeconds = option.personal_seconds + comfortSeconds;
   const returnSeconds = returnRoute
@@ -2113,7 +2434,9 @@ async function selectRouteOption(option) {
   setRouteHint(
     option.history_route
       ? `Based on the median moving time from ${option.history_ride_count} matching Strava ${option.history_ride_count === 1 ? "ride" : "rides"}.`
-      : `Based on your ${statusData.activity_count.toLocaleString()} rides; route time uses your typical speed.`,
+      : statusData.activity_count
+        ? `Based on your ${statusData.activity_count.toLocaleString()} rides; route time uses your typical speed.`
+        : `Using a typical cycling pace of ${statusData.personal_speed_kmh} km/h.`,
   );
   await loadRouteWeather(option.geometry.coordinates);
 }
@@ -2248,7 +2571,9 @@ function updateNavigationDisplay(position, accuracy, speedMetersPerSecond) {
   const pace = speedMetersPerSecond > 1 && speedMetersPerSecond < 14
     ? speedMetersPerSecond
     : routePace;
-  const eta = new Date(Date.now() + remaining / Math.max(1, pace) * 1000);
+  const remainingSeconds = remaining / Math.max(1, pace);
+  const eta = new Date(Date.now() + remainingSeconds * 1000);
+  $("navigation-time-left").textContent = remaining < 20 ? "Arrived" : formatDuration(remainingSeconds);
   $("navigation-eta").textContent = remaining < 20 ? "Arrived" : formatClockTime(eta);
   $("navigation-speed").textContent = speedMetersPerSecond === null
     ? "—"
@@ -2306,7 +2631,9 @@ function updateNavigationDisplay(position, accuracy, speedMetersPerSecond) {
   queueSharedLocation(
     { latitude: position.lat, longitude: position.lon, progress, active: true },
   );
-  map.setView(latLng, Math.max(map.getZoom(), 16), { animate: true, duration: 0.4 });
+  if (!map.getCenter().equals(latLng) && map.distance(map.getCenter(), latLng) > 15) {
+    map.panTo(latLng, { animate: false });
+  }
 }
 
 function startNavigation() {
@@ -2459,7 +2786,10 @@ async function planRoute() {
   const routeRequest = {
     start: { ...origin },
     destination: { ...destination },
-    stops: stops.map((stop) => stop.point && { ...stop.point }),
+    stops: [
+      ...stops.map((stop) => stop.point && { ...stop.point }),
+      ...manualRoutePoints,
+    ],
     return_trip: $("return-trip").checked,
   };
   routeButton.disabled = true;
@@ -2478,8 +2808,9 @@ async function planRoute() {
     lastRoutedDestination = destination;
     setRidesVisible(false);
     $("route-result").hidden = false;
-    $("estimate-note").textContent =
-      `Based on your ${statusData.activity_count.toLocaleString()} imported rides (${statusData.personal_speed_kmh} km/h typical pace). Moving time excludes stops and traffic.`;
+    $("estimate-note").textContent = result.pace_source === "default cycling estimate"
+      ? `Using a typical cycling pace of ${result.personal_speed_kmh} km/h. Import ride history to personalize this estimate. Moving time excludes stops and traffic.`
+      : `Based on your ${statusData.activity_count.toLocaleString()} imported rides (${result.personal_speed_kmh} km/h typical pace). Moving time excludes stops and traffic.`;
     $("route-road-note").textContent =
       "The quieter-roads option favors the available route with the least distance on signed M, N, and R roads. A short main-road link may still be needed.";
     selectedRouteId = routeOptions[0].id;
@@ -2525,9 +2856,14 @@ $("clear-destination").addEventListener("click", () => {
   updateRouteButton();
 });
 $("map-locate").addEventListener("click", setLocation);
+$("map-fullscreen").addEventListener("click", () => void toggleMapFullscreen());
 $("route-button").addEventListener("click", planRoute);
 $("explore-button").addEventListener("click", exploreReachablePlaces);
 $("bike-profile-form").addEventListener("submit", saveBikeProfile);
+$("bike-service-form").addEventListener("submit", addBikeService);
+for (const button of document.querySelectorAll("[data-replace-tyre]")) {
+  button.addEventListener("click", () => void replaceTyre(button.dataset.replaceTyre));
+}
 $("bike-type").addEventListener("change", () => {
   renderBikeProfile($("bike-type").value, $("bike-model").value.trim());
 });
@@ -2541,6 +2877,28 @@ for (const tab of document.querySelectorAll(".workspace-tab")) {
 }
 $("start-navigation").addEventListener("click", startNavigation);
 $("share-route-button").addEventListener("click", createRouteShare);
+$("manual-route-button").addEventListener("click", () => {
+  if (!origin || !destination) {
+    setRouteHint("Choose your start and end points before adding manual waypoints.", true);
+    return;
+  }
+  clearManualWaypoints();
+  manualRoutePicking = true;
+  $("manual-route-controls").hidden = false;
+  $("manual-route-finish").disabled = true;
+  $("manual-route-button").textContent = "Selecting waypoints…";
+  map.getContainer().style.cursor = "crosshair";
+  setRouteHint("Tap the map to add route waypoints, then plan the route.");
+});
+$("manual-route-cancel").addEventListener("click", clearManualWaypoints);
+$("manual-route-finish").addEventListener("click", () => {
+  if (!manualRoutePoints.length) return;
+  manualRoutePicking = false;
+  map.getContainer().style.cursor = "";
+  $("manual-route-controls").hidden = true;
+  $("manual-route-button").textContent = "Edit manual waypoints";
+  void planRoute();
+});
 $("copy-route-share").addEventListener("click", () => {
   void copyRouteShareLink($("route-share-url").value, updateRouteShareStatus);
 });
@@ -2606,6 +2964,10 @@ $("close-result").addEventListener("click", () => {
   lastRoutedDestination = null;
 });
 map.on("click", (event) => {
+  if (manualRoutePicking) {
+    addManualRouteWaypoint(event.latlng);
+    return;
+  }
   const field = pendingMapField || activePlaceField || (!origin ? originField : destinationField);
   updatePlaceValue(
     field,
@@ -2613,19 +2975,10 @@ map.on("click", (event) => {
     `${event.latlng.lat.toFixed(5)}, ${event.latlng.lng.toFixed(5)}`,
   );
 });
+document.addEventListener("contextmenu", (event) => event.preventDefault());
 document.addEventListener("click", (event) => {
   if (event.target.closest(".route-form")) return;
   for (const field of placeFields.values()) field.suggestions.hidden = true;
-});
-$("sync-button").addEventListener("click", async () => {
-  $("sync-button").disabled = true;
-  try {
-    await fetchJson("/api/sync", { method: "POST" });
-    await loadStatus();
-  } catch (error) {
-    setRouteHint(error.message, true);
-    $("sync-button").disabled = false;
-  }
 });
 function setAuthMode(mode) {
   authMode = mode;
@@ -2766,9 +3119,6 @@ const toggleTheme = () => setTheme(
 $("theme-toggle").addEventListener("click", toggleTheme);
 $("dialog-theme-toggle").addEventListener("click", toggleTheme);
 
-if (new URLSearchParams(location.search).has("connected")) {
-  history.replaceState({}, "", "/");
-}
 async function initialize() {
   if (sharedRouteToken) {
     await loadSharedRoute();
