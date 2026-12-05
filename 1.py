@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
 import fitdecode
+import psycopg
 from cryptography.fernet import Fernet, InvalidToken
 from flask import Flask, g, jsonify, request, send_file, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -37,18 +38,31 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
 render_deployment = os.environ.get("RENDER", "").lower() in {"1", "true", "yes"}
+database_url = (
+    os.environ.get("DATABASE_URL")
+    or os.environ.get("SUPABASE_DB_URL")
+)
+if database_url and database_url.startswith("postgres://"):
+    database_url = "postgresql://" + database_url[len("postgres://") :]
+if database_url and not database_url.startswith("postgresql://"):
+    raise RuntimeError(
+        "DATABASE_URL must be a PostgreSQL connection string, not a Supabase project URL. "
+        "Use Supabase's Postgres connection string."
+    )
+postgres_database = bool(database_url)
 database_setting = os.environ.get("BIKE_MAP_DATABASE")
-if database_setting:
+if postgres_database:
+    DATABASE_PATH = None
+elif database_setting:
     DATABASE_PATH = Path(database_setting)
 elif render_deployment:
     DATABASE_PATH = Path(os.environ.get("RENDER_DISK_PATH", "/var/data")) / "rides.sqlite3"
 else:
     DATABASE_PATH = BASE_DIR / "instance" / "rides.sqlite3"
-if render_deployment and not DATABASE_PATH.parent.is_dir():
+if render_deployment and not postgres_database and not DATABASE_PATH.parent.is_dir():
     raise RuntimeError(
-        f"Render needs a persistent disk mounted at {DATABASE_PATH.parent}. "
-        f"In the Render service settings, mount a disk there and set "
-        f"BIKE_MAP_DATABASE={DATABASE_PATH}."
+        "Set DATABASE_URL to a PostgreSQL connection string for Supabase or another "
+        "managed PostgreSQL service. Render's local filesystem is ephemeral."
     )
 BIKE_ROUTER = "https://routing.openstreetmap.de/routed-bike/route/v1/driving"
 IRELAND_BOUNDARY_GEOJSON = BASE_DIR / "static" / "ireland-boundary.geojson"
@@ -137,16 +151,61 @@ def utc_now() -> str:
 
 
 @contextmanager
-def connect_db() -> Generator[sqlite3.Connection, None, None]:
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DATABASE_PATH, timeout=15)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
+def connect_db() -> Generator[Any, None, None]:
+    if postgres_database:
+        connection = PostgreSQLConnection(
+            psycopg.connect(
+                database_url,
+                connect_timeout=10,
+                prepare_threshold=None,
+                row_factory=hybrid_row_factory,
+            )
+        )
+    else:
+        DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(DATABASE_PATH, timeout=15)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
     try:
         yield connection
         connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
+
+
+class DatabaseRow(dict):
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+def hybrid_row_factory(cursor: Any) -> Callable[[tuple[Any, ...]], DatabaseRow]:
+    columns = [column.name for column in cursor.description]
+    return lambda values: DatabaseRow(zip(columns, values))
+
+
+class PostgreSQLConnection:
+    def __init__(self, connection: psycopg.Connection) -> None:
+        self.connection = connection
+
+    def execute(self, query: str, parameters: Any = ()) -> Any:
+        return self.connection.execute(query.replace("?", "%s"), parameters)
+
+    def executemany(self, query: str, parameters: Any) -> Any:
+        return self.connection.executemany(query.replace("?", "%s"), parameters)
+
+    def commit(self) -> None:
+        self.connection.commit()
+
+    def rollback(self) -> None:
+        self.connection.rollback()
+
+    def close(self) -> None:
+        self.connection.close()
 
 
 def migrate_legacy_render_database(
@@ -181,17 +240,26 @@ def migrate_legacy_render_database(
 
 
 def initialize_database() -> None:
+    auto_id = "SERIAL PRIMARY KEY" if postgres_database else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    email_definition = (
+        "TEXT NOT NULL UNIQUE"
+        if postgres_database
+        else "TEXT NOT NULL COLLATE NOCASE UNIQUE"
+    )
+    archive_blob_type = "BYTEA" if postgres_database else "BLOB"
     with connect_db() as connection:
         connection.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                id {auto_id},
+                email {email_definition},
                 password_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 archive_imported_at TEXT NOT NULL DEFAULT '',
                 import_state TEXT NOT NULL DEFAULT 'idle',
-                import_error TEXT NOT NULL DEFAULT ''
+                import_error TEXT NOT NULL DEFAULT '',
+                bike_type TEXT NOT NULL DEFAULT 'road',
+                bike_model TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -221,9 +289,9 @@ def initialize_database() -> None:
             """
         )
         connection.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS favorite_places (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {auto_id},
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 label TEXT NOT NULL,
                 latitude REAL NOT NULL,
@@ -257,9 +325,9 @@ def initialize_database() -> None:
             """
         )
         connection.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS bike_service_records (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {auto_id},
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 service_date TEXT NOT NULL,
                 service_type TEXT NOT NULL,
@@ -278,30 +346,31 @@ def initialize_database() -> None:
             """
         )
         connection.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS archive_uploads (
                 user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
                 filename TEXT NOT NULL,
-                encrypted_content BLOB NOT NULL,
+                encrypted_content {archive_blob_type} NOT NULL,
                 imported_at TEXT NOT NULL
             )
             """
         )
-        _ensure_column(
-            connection,
-            "route_shares",
-            "route_updated_at",
-            "TEXT NOT NULL DEFAULT ''",
-        )
-        _ensure_column(
-            connection,
-            "route_shares",
-            "token_cipher",
-            "TEXT NOT NULL DEFAULT ''",
-        )
-        _ensure_column(connection, "users", "bike_type", "TEXT NOT NULL DEFAULT 'road'")
-        _ensure_column(connection, "users", "bike_model", "TEXT NOT NULL DEFAULT ''")
-        _migrate_legacy_data(connection)
+        if not postgres_database:
+            _ensure_column(
+                connection,
+                "route_shares",
+                "route_updated_at",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            _ensure_column(
+                connection,
+                "route_shares",
+                "token_cipher",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            _ensure_column(connection, "users", "bike_type", "TEXT NOT NULL DEFAULT 'road'")
+            _ensure_column(connection, "users", "bike_model", "TEXT NOT NULL DEFAULT ''")
+            _migrate_legacy_data(connection)
 
 
 def _ensure_column(
@@ -375,7 +444,7 @@ def _create_activities_table(connection: sqlite3.Connection) -> None:
     )
 
 
-def get_user(user_id: int) -> sqlite3.Row | None:
+def get_user(user_id: int) -> DatabaseRow | sqlite3.Row | None:
     with connect_db() as connection:
         return connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
 
@@ -1601,11 +1670,11 @@ def register():
     try:
         with connect_db() as connection:
             cursor = connection.execute(
-                "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
+                "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?) RETURNING id",
                 (email, generate_password_hash(password), utc_now()),
             )
-            user_id = int(cursor.lastrowid)
-    except sqlite3.IntegrityError:
+            user_id = int(cursor.fetchone()["id"])
+    except (sqlite3.IntegrityError, psycopg.errors.UniqueViolation):
         record_failed_login(rate_key)
         return error_response("That email already has an account. Sign in instead.", 409)
     record_failed_login(rate_key)
@@ -1770,7 +1839,7 @@ def api_stats():
                    COALESCE(SUM(moving_time), 0) AS moving_time,
                    COALESCE(SUM(elevation_gain), 0) AS elevation_gain_m
             FROM activities
-            WHERE user_id = ? AND substr(start_date, 1, 4) GLOB '[0-9][0-9][0-9][0-9]'
+            WHERE user_id = ?
             GROUP BY year ORDER BY year
             """,
             (g.user_id,),
@@ -1792,6 +1861,13 @@ def api_stats():
             """,
             (g.user_id,),
         ).fetchall()
+    yearly = [
+        row
+        for row in yearly
+        if isinstance(row["year"], str)
+        and len(row["year"]) == 4
+        and row["year"].isdigit()
+    ]
     total_distance = float(summary["distance_m"])
     moving_time = int(summary["moving_time"])
     return jsonify(
@@ -2068,12 +2144,14 @@ def api_add_bike_service():
             """
             INSERT INTO bike_service_records (user_id, service_date, service_type, notes, created_at)
             VALUES (?, ?, ?, ?, ?)
+            RETURNING id
             """,
             (g.user_id, service_date, service_type.strip(), notes.strip(), utc_now()),
         )
+        service_id = int(cursor.fetchone()["id"])
     return jsonify(
         {
-            "id": int(cursor.lastrowid),
+            "id": service_id,
             "service_date": service_date,
             "service_type": service_type.strip(),
             "notes": notes.strip(),
@@ -2134,7 +2212,7 @@ def api_favorites():
             """
             SELECT id, label, latitude, longitude, created_at
             FROM favorite_places WHERE user_id = ?
-            ORDER BY label COLLATE NOCASE LIMIT 100
+            ORDER BY lower(label) LIMIT 100
             """,
             (g.user_id,),
         ).fetchall()
@@ -2185,10 +2263,11 @@ def api_add_favorite():
             """
             INSERT INTO favorite_places (user_id, label, latitude, longitude, created_at)
             VALUES (?, ?, ?, ?, ?)
+            RETURNING id
             """,
             (g.user_id, label.strip(), latitude, longitude, utc_now()),
         )
-        favorite_id = int(cursor.lastrowid)
+        favorite_id = int(cursor.fetchone()["id"])
     return jsonify(
         {
             "id": favorite_id,
@@ -2682,7 +2761,7 @@ def api_route():
     return response
 
 
-if render_deployment and migrate_legacy_render_database(
+if render_deployment and not postgres_database and migrate_legacy_render_database(
     BASE_DIR / "instance" / "rides.sqlite3", DATABASE_PATH
 ):
     logger.info("Copied the existing SQLite database to the persistent Render disk.")

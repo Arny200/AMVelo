@@ -24,6 +24,10 @@ class AccountIsolationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.temp_directory = tempfile.TemporaryDirectory()
+        cls.database_url_environment = {
+            key: os.environ.pop(key, None)
+            for key in ("DATABASE_URL", "SUPABASE_DB_URL", "SUPABASE_URL")
+        }
         os.environ["BIKE_MAP_DATABASE"] = str(Path(cls.temp_directory.name) / "test.sqlite3")
         os.environ["SECRET_KEY"] = "test-secret-" + "x" * 40
         SPEC.loader.exec_module(APPLICATION)
@@ -33,6 +37,9 @@ class AccountIsolationTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.temp_directory.cleanup()
         os.environ.pop("BIKE_MAP_DATABASE", None)
+        for key, value in cls.database_url_environment.items():
+            if value is not None:
+                os.environ[key] = value
         os.environ.pop("SECRET_KEY", None)
 
     def csrf(self, client) -> str:
@@ -58,6 +65,29 @@ class AccountIsolationTests(unittest.TestCase):
             APPLICATION.login_attempts.clear()
         with APPLICATION.connect_db() as connection:
             connection.execute("DELETE FROM auth_attempts")
+
+    def test_postgresql_connection_translates_sqlite_placeholders(self) -> None:
+        connection = MagicMock()
+        adapter = APPLICATION.PostgreSQLConnection(connection)
+
+        adapter.execute("SELECT id FROM users WHERE email = ?", ("rider@example.test",))
+
+        connection.execute.assert_called_once_with(
+            "SELECT id FROM users WHERE email = %s", ("rider@example.test",)
+        )
+
+    def test_postgresql_rows_support_named_and_positional_access(self) -> None:
+        cursor = MagicMock()
+        id_column = MagicMock()
+        id_column.name = "id"
+        email_column = MagicMock()
+        email_column.name = "email"
+        cursor.description = [id_column, email_column]
+
+        row = APPLICATION.hybrid_row_factory(cursor)((7, "rider@example.test"))
+
+        self.assertEqual(row["id"], 7)
+        self.assertEqual(row[1], "rider@example.test")
 
     def test_anonymous_users_cannot_read_private_apis(self) -> None:
         client = APPLICATION.app.test_client()
