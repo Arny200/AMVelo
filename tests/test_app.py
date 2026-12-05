@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 import uuid
@@ -158,6 +159,29 @@ class AccountIsolationTests(unittest.TestCase):
             },
         )
         self.assertEqual(client.get("/api/bike-image?q=").status_code, 400)
+
+    def test_legacy_render_database_is_copied_only_when_disk_db_is_missing(self) -> None:
+        source = Path(self.temp_directory.name) / "legacy-rides.sqlite3"
+        destination = Path(self.temp_directory.name) / "persistent" / "rides.sqlite3"
+        destination.parent.mkdir()
+        connection = sqlite3.connect(source)
+        try:
+            connection.execute("CREATE TABLE sample (value TEXT NOT NULL)")
+            connection.execute("INSERT INTO sample (value) VALUES ('preserve me')")
+            connection.commit()
+        finally:
+            connection.close()
+
+        self.assertTrue(APPLICATION.migrate_legacy_render_database(source, destination))
+        connection = sqlite3.connect(destination)
+        try:
+            self.assertEqual(
+                connection.execute("SELECT value FROM sample").fetchone()[0],
+                "preserve me",
+            )
+        finally:
+            connection.close()
+        self.assertFalse(APPLICATION.migrate_legacy_render_database(source, destination))
 
     def test_activity_ids_data_and_encrypted_routes_are_account_scoped(self) -> None:
         first = APPLICATION.app.test_client()

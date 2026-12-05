@@ -14,6 +14,7 @@ import re
 import secrets
 import sqlite3
 import statistics
+import tempfile
 import threading
 import time
 import zipfile
@@ -45,8 +46,9 @@ else:
     DATABASE_PATH = BASE_DIR / "instance" / "rides.sqlite3"
 if render_deployment and not DATABASE_PATH.parent.is_dir():
     raise RuntimeError(
-        "Render needs a persistent disk mounted at RENDER_DISK_PATH (default /var/data); "
-        "set BIKE_MAP_DATABASE to a file on that disk."
+        f"Render needs a persistent disk mounted at {DATABASE_PATH.parent}. "
+        f"In the Render service settings, mount a disk there and set "
+        f"BIKE_MAP_DATABASE={DATABASE_PATH}."
     )
 BIKE_ROUTER = "https://routing.openstreetmap.de/routed-bike/route/v1/driving"
 IRELAND_BOUNDARY_GEOJSON = BASE_DIR / "static" / "ireland-boundary.geojson"
@@ -145,6 +147,37 @@ def connect_db() -> Generator[sqlite3.Connection, None, None]:
         connection.commit()
     finally:
         connection.close()
+
+
+def migrate_legacy_render_database(
+    source_path: Path, destination_path: Path
+) -> bool:
+    if (
+        source_path.resolve() == destination_path.resolve()
+        or destination_path.exists()
+        or not source_path.is_file()
+    ):
+        return False
+    temp_descriptor, temp_name = tempfile.mkstemp(
+        prefix=".rides-migration-", suffix=".sqlite3", dir=destination_path.parent
+    )
+    os.close(temp_descriptor)
+    temp_path = Path(temp_name)
+    source = sqlite3.connect(source_path, timeout=15)
+    try:
+        destination = sqlite3.connect(temp_path, timeout=15)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+        try:
+            os.link(temp_path, destination_path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        source.close()
+        temp_path.unlink(missing_ok=True)
 
 
 def initialize_database() -> None:
@@ -2648,6 +2681,11 @@ def api_route():
     response.headers["Cache-Control"] = "no-store"
     return response
 
+
+if render_deployment and migrate_legacy_render_database(
+    BASE_DIR / "instance" / "rides.sqlite3", DATABASE_PATH
+):
+    logger.info("Copied the existing SQLite database to the persistent Render disk.")
 
 initialize_database()
 
