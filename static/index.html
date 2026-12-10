@@ -24,7 +24,7 @@
     }
   </script>
   <link rel="preconnect" href="https://unpkg.com">
-  <link rel="preconnect" href="https://a.basemaps.cartocdn.com">
+  <link rel="preconnect" href="https://tile.openstreetmap.org">
   <link rel="preconnect" href="https://api.open-meteo.com">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <link rel="stylesheet" href="/static/style.css">
@@ -195,7 +195,7 @@
         </div>
         <button class="manual-route-button" id="manual-route-button" type="button">Add manual route waypoints</button>
         <div class="manual-route-controls" id="manual-route-controls" hidden>
-          <p>Tap the map to add up to five waypoints. Routes will follow roads near your selections.</p>
+          <p>Tap roads or junctions along your intended path. The route passes through your selected points and follows the road network between them, with up to 20 intermediate points.</p>
           <span id="manual-route-count">0 waypoints added</span>
           <div>
             <button type="button" id="manual-route-cancel">Cancel</button>
@@ -359,7 +359,7 @@
       <button class="greenways-toggle" id="greenways-toggle" type="button" aria-label="Hide mapped Irish greenways" aria-pressed="true" title="Hide mapped Irish greenways" disabled>
         <span class="greenway-key" aria-hidden="true"></span><span>Greenways</span>
       </button>
-      <button class="rides-toggle" id="rides-toggle" type="button" aria-label="Hide my ride history" aria-pressed="true" title="Hide my ride history" disabled>
+      <button class="rides-toggle" id="rides-toggle" type="button" aria-label="Show my ride history" aria-pressed="false" title="Show my ride history" disabled>
         <span class="rides-key" aria-hidden="true"></span><span>My rides</span>
       </button>
       <button class="map-locate icon-button" id="map-locate" aria-label="Center map on my location" title="Center on my location">
@@ -369,7 +369,7 @@
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></svg>
       </button>
       <div class="map-legend"><span class="legend-mark"></span><span>YOUR RIDES</span><span class="legend-divider"></span><span class="legend-route"></span><span>PLANNED ROUTE</span><span class="legend-divider"></span><span class="greenway-key legend-greenway"></span><span>GREENWAYS</span></div>
-      <div class="map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a> · Basemap © <a href="https://carto.com/attributions" target="_blank" rel="noreferrer">CARTO</a> · Routing by OpenStreetMap</div>
+      <div class="map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a> · Routing by OpenStreetMap</div>
       <div class="aircraft-attribution" id="aircraft-attribution" hidden>Live aircraft data · ADSB.lol</div>
       <section class="shared-route-view" id="shared-route-view" aria-label="Shared live route" hidden>
         <div class="shared-route-card">
@@ -449,7 +449,7 @@
     <div class="eyebrow">A LITTLE TRANSPARENCY</div>
     <h2>Yours, all the way.</h2>
     <p>Your account can only read its own rides; accounts are separated in storage and personal API responses are not publicly cached. If you create a route share link, anyone with that link can see the selected route, your current location while navigating, and your progress. It remains available until you choose Stop sharing; the last location stays visible after navigation ends. Treat the link as public. The site operator must protect the server and its database. We import only the Strava activities list and cycling tracks from your archive, not the separate profile, social, health, or privacy-zone files. Your latest uploaded archive ZIP is encrypted and saved to your account until replaced or deleted.</p>
-    <p>To plan a route, the app sends your chosen departure, stops, and arrival points to its bicycle-routing provider. Place search sends your search text to OpenStreetMap's Nominatim service; current weather for the map centre and route, sampled route elevations, and sunset times are requested from Open-Meteo; and map tiles reveal the displayed map area to OpenStreetMap and CARTO. The map uses CARTO's light and dark basemaps with OpenStreetMap data. When you enter a bike make or model, AMVelo searches Wikimedia Commons and displays a relevant public image with its credit where available. Greenway paths are mapped OpenStreetMap bicycle routes, so completeness depends on the community map data. Use of these external services is optional to your account but needed for those features.</p>
+    <p>To plan a route, the app sends your chosen departure, stops, and arrival points to its bicycle-routing provider. Place search sends your search text to OpenStreetMap's Nominatim service; current weather for the map centre and route, sampled route elevations, and sunset times are requested from Open-Meteo; and map tiles reveal the displayed map area to OpenStreetMap. The map uses OpenStreetMap tiles, with a client-side dark theme. When you enter a bike make or model, AMVelo searches Wikimedia Commons and displays a relevant public image with its credit where available. Greenway paths are mapped OpenStreetMap bicycle routes, so completeness depends on the community map data. Use of these external services is optional to your account but needed for those features.</p>
     <p>Import a newer Strava archive to refresh your ride history. Route estimates use your recent riding pace when available, or a typical 16 km/h cycling pace otherwise. They’re a guide, not a promise—and don’t include stops or traffic signals.</p>
     <section class="about-section" aria-labelledby="about-heading">
       <div class="eyebrow">ABOUT AMVELO</div>

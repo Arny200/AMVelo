@@ -795,6 +795,35 @@ class AccountIsolationTests(unittest.TestCase):
         self.assertIn('id="account-share-manager"', index_html)
         self.assertNotIn("Most scenic", index_html)
 
+    def test_my_rides_toggle_starts_off(self) -> None:
+        index_html = (APP_PATH.parent / "static" / "index.html").read_text(
+            encoding="utf-8"
+        )
+        rides_toggle = index_html.split('id="rides-toggle"', maxsplit=1)[1].split(
+            ">", maxsplit=1
+        )[0]
+
+        self.assertIn('aria-pressed="false"', rides_toggle)
+        self.assertIn('aria-label="Show my ride history"', rides_toggle)
+
+    def test_route_api_rejects_more_than_twenty_waypoints(self) -> None:
+        client = APPLICATION.app.test_client()
+        csrf = self.register(client)
+        point = {"lat": 52.0, "lon": -8.0}
+
+        response = client.post(
+            "/api/route",
+            json={
+                "start": point,
+                "stops": [point] * 21,
+                "destination": point,
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("up to 20 stops", response.json["error"])
+
     def test_route_api_rejects_points_outside_ireland(self) -> None:
         owner = APPLICATION.app.test_client()
         csrf = self.register(owner)

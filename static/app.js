@@ -44,25 +44,27 @@ const map = L.map("map", {
   minZoom: 6,
   maxBounds: irelandBounds.pad(0.2),
   maxBoundsViscosity: 1,
+  preferCanvas: true,
 });
 map.fitBounds(irelandBounds.pad(0.08), { padding: [24, 24], maxZoom: 7 });
 L.control.zoom({ position: "bottomright" }).addTo(map);
+map.createPane("oceanMask");
+map.getPane("oceanMask").style.zIndex = "350";
+map.getPane("oceanMask").style.pointerEvents = "none";
 const mapBaseLayers = {
-  light: L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
-    subdomains: "abcd",
-    maxZoom: 20,
+  light: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
     updateWhenZooming: false,
     updateWhenIdle: true,
     keepBuffer: 3,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
   }),
-  dark: L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-    subdomains: "abcd",
-    maxZoom: 20,
+  dark: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
     updateWhenZooming: false,
     updateWhenIdle: true,
     keepBuffer: 3,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
   }),
 };
 let activeMapBaseLayer = mapBaseLayers[initialTheme];
@@ -78,6 +80,7 @@ const coastlineMask = L.polygon(
     fillOpacity: 1,
     fillRule: "evenodd",
     interactive: false,
+    pane: "oceanMask",
   },
 ).addTo(map);
 const greenwaysLayer = L.geoJSON(null, {
@@ -156,7 +159,7 @@ let stops = [];
 let activePlaceField = null;
 let pendingMapField = null;
 let routeOptions = [];
-const MAX_MANUAL_ROUTE_WAYPOINTS = 5;
+const MAX_MANUAL_ROUTE_WAYPOINTS = 20;
 let manualRoutePicking = false;
 let manualRoutePoints = [];
 let manualRouteMarkers = [];
@@ -1315,7 +1318,9 @@ function setAircraftVisible(visible) {
   if (aircraftVisible) {
     aircraftLayer.addTo(map);
     void refreshAircraft();
-    aircraftPollTimer = setInterval(() => void refreshAircraft(), 20_000);
+    aircraftPollTimer = setInterval(() => {
+      if (!document.hidden) void refreshAircraft();
+    }, 20_000);
   } else {
     map.removeLayer(aircraftLayer);
     aircraftLayer.clearLayers();
@@ -1462,8 +1467,10 @@ function updatePlaceValue(field, point, label) {
       ? "End"
       : "Stop";
   field.marker.bindTooltip(markerLabel, {
-    direction: "top",
-    offset: [0, -8],
+    permanent: true,
+    direction: "right",
+    offset: [9, 0],
+    className: `route-marker-label route-marker-label-${markerKind}`,
   });
   if (field.role === "origin") {
     origin = field.point;
@@ -2688,7 +2695,7 @@ function startNavigation() {
         : "GPS signal unavailable · move to an open area and try again";
       $("navigation-location-status").textContent = "Waiting for GPS signal…";
     },
-    { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 },
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 },
   );
 }
 
@@ -3109,10 +3116,23 @@ $("archive-file").addEventListener("change", (event) => {
   $("archive-file-detail").textContent = `${size} · Ready to import`;
 });
 const infoDialog = $("info-dialog");
+function closeInfoDialog() {
+  if (!infoDialog.open || infoDialog.classList.contains("closing")) return;
+  infoDialog.classList.add("closing");
+}
+infoDialog.addEventListener("animationend", (event) => {
+  if (event.animationName !== "dialog-exit") return;
+  infoDialog.classList.remove("closing");
+  infoDialog.close();
+});
+infoDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  closeInfoDialog();
+});
 $("privacy-button").addEventListener("click", () => infoDialog.showModal());
 $("menu-button").addEventListener("click", () => infoDialog.showModal());
-$("dialog-close").addEventListener("click", () => infoDialog.close());
-$("dialog-ok").addEventListener("click", () => infoDialog.close());
+$("dialog-close").addEventListener("click", closeInfoDialog);
+$("dialog-ok").addEventListener("click", closeInfoDialog);
 const toggleTheme = () => setTheme(
   document.documentElement.dataset.theme === "dark" ? "light" : "dark",
 );
@@ -3133,6 +3153,11 @@ async function initialize() {
   }
 }
 initialize();
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (statusData) void loadStatus();
+  if (aircraftVisible) void refreshAircraft();
+});
 setInterval(() => {
-  if (statusData) loadStatus();
+  if (statusData && !document.hidden) void loadStatus();
 }, 60000);
