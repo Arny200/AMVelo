@@ -183,8 +183,13 @@ class DatabaseRow(dict):
         return super().__getitem__(key)
 
 
-def hybrid_row_factory(cursor: Any) -> Callable[[tuple[Any, ...]], DatabaseRow]:
-    columns = [column.name for column in cursor.description]
+def hybrid_row_factory(
+    cursor: Any,
+) -> Callable[[tuple[Any, ...]], DatabaseRow | tuple[Any, ...]]:
+    description = cursor.description
+    if description is None:
+        return tuple
+    columns = [column.name for column in description]
     return lambda values: DatabaseRow(zip(columns, values))
 
 
@@ -371,6 +376,25 @@ def initialize_database() -> None:
             _ensure_column(connection, "users", "bike_type", "TEXT NOT NULL DEFAULT 'road'")
             _ensure_column(connection, "users", "bike_model", "TEXT NOT NULL DEFAULT ''")
             _migrate_legacy_data(connection)
+
+
+def initialize_database_with_connection_guidance() -> None:
+    try:
+        initialize_database()
+    except psycopg.OperationalError as error:
+        database_host = urlsplit(database_url).hostname if database_url else None
+        if (
+            database_host
+            and database_host.endswith(".supabase.co")
+            and "network is unreachable" in str(error).casefold()
+        ):
+            raise RuntimeError(
+                "Render cannot reach Supabase's direct database endpoint. Set "
+                "DATABASE_URL to the Supabase Session Pooler connection string "
+                "(host ending in pooler.supabase.com, with SSL enabled), not the "
+                "Direct connection string."
+            ) from error
+        raise
 
 
 def _ensure_column(
@@ -2766,7 +2790,7 @@ if render_deployment and not postgres_database and migrate_legacy_render_databas
 ):
     logger.info("Copied the existing SQLite database to the persistent Render disk.")
 
-initialize_database()
+initialize_database_with_connection_guidance()
 
 if __name__ == "__main__":
     if public_deployment:

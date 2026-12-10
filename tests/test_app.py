@@ -76,6 +76,24 @@ class AccountIsolationTests(unittest.TestCase):
             "SELECT id FROM users WHERE email = %s", ("rider@example.test",)
         )
 
+    def test_unreachable_supabase_direct_connection_explains_session_pooler(self) -> None:
+        with (
+            patch.object(
+                APPLICATION,
+                "database_url",
+                "postgresql://postgres:secret@db.example.supabase.co/postgres",
+            ),
+            patch.object(
+                APPLICATION,
+                "initialize_database",
+                side_effect=APPLICATION.psycopg.OperationalError(
+                    "Network is unreachable"
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Session Pooler"):
+                APPLICATION.initialize_database_with_connection_guidance()
+
     def test_postgresql_rows_support_named_and_positional_access(self) -> None:
         cursor = MagicMock()
         id_column = MagicMock()
@@ -88,6 +106,14 @@ class AccountIsolationTests(unittest.TestCase):
 
         self.assertEqual(row["id"], 7)
         self.assertEqual(row[1], "rider@example.test")
+
+    def test_postgresql_row_factory_handles_statements_without_results(self) -> None:
+        cursor = MagicMock()
+        cursor.description = None
+
+        make_row = APPLICATION.hybrid_row_factory(cursor)
+
+        self.assertEqual(make_row((1, "ignored")), (1, "ignored"))
 
     def test_anonymous_users_cannot_read_private_apis(self) -> None:
         client = APPLICATION.app.test_client()
